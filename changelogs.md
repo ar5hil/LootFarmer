@@ -8,6 +8,34 @@ branched/forked oddly — the macOS branch briefly carried v17 then jumped to
 v19; there was never a released v18 with distinct changes beyond the security
 work listed.
 
+## v39 — 2026-12-01
+- Walls: the builder list is read on a dimmed screen too (prices on BlueStacks Air peak at ~178 brightness and were
+  skipped, so the bot said "every wall is max" and stopped). It only says so now when the account's scan agrees.
+- Buttons captured in Setup are saved as `<name>_alt_user.png`: an update no longer overwrites them.
+- The Groq helper only taps buttons that close a popup (X, Close, Later, Cancel, Reload, Try Again): never Okay or
+  Confirm, which can confirm a gem spend.
+- Brought over from the Windows version (v87): new village UI (Build panel, storage, profile/settings data export), wall row buying, smart farming, lifetime loot, multi-point drop lines with a second line, redeploy of leftovers, Fill & Switch, Elixir Farm, pets, account cards, phone controls, new theme, updated building data and icons.
+- "Connection error", "Connection lost" and "Anyone there?" are recognised at 240 and 320 DPI.
+- Ranked Battle: its attacks (0/12 to 11/12) are done first, without the loot check or early surrender; once all are used, normal battles. Switch in Settings > Loot.
+- macOS: mouse-wheel scrolling, right-click and touch drops.
+- Ranked Battle live fixes: the camera check now also confirms the zoom, the counter is read on a dimmed menu and
+  on "Attacks Completed! 12/12", an unreadable counter is looked at again before falling back to a normal battle,
+  and a ranked battle is no longer ended early once damage was done.
+- Ranked battles are never surrendered: the bot waits for the battle-over screen, and a restart mid-battle still knows
+  the battle is ranked.
+- A dimmed game picture is brightened before the troop bar is read (the siege machine card was misread).
+- No built-in Discord webhook any more: blank `discord_webhook` sends nothing. A tunnel left running by an earlier start
+  is stopped when the phone view or public link is off.
+- BlueStacks display fix sets DPI 240 on macOS too. Screen recognition matches its buttons in parallel.
+- "Another device is connecting to this Village" is recognised: the bot waits 5 minutes, then taps RELOAD.
+- Discord retries stop on a deleted webhook; `--update` / `--package` use the README files that exist.
+- Home deploy fixes (heroes missed, deploy slow): after the battle's first drop the bot waits until the game takes
+  input again (it ignored up to ~4 s of taps there); 0.25 s after picking a card and 0.1 s after each batch of taps
+  (a tap ~10 ms after another was dropped, losing whole cards). A hero that didn't go down is retried at other spots,
+  checked on screen. A hero / siege machine already on the field is never re-tapped (fired abilities, opened the
+  siege early); ability taps go only to heroes on the field. No troops placed = one camera reset, then stop.
+- Every adb command of a home attack is logged to `debug_taps/` with its before / after pictures (last 60 kept).
+
 ## v37 — 2026-10-10
 
 - New setting in Settings > Recovery: **auto_reload_inactivity** (default on) — the bot clicks RELOAD GAME on the "Anyone there?" Inactivity dialog (up to 3 attempts, 10s apart), then relaunches the game if it won't clear.

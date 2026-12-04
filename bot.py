@@ -15,7 +15,6 @@ Unrecognised screen for a while -> press Back -> relaunch the game ->
 
 Run:           python bot.py
 Self-check:    python bot.py --selftest
-Old version:   bot_old.py (untouched backup)
 """
 import importlib.util
 import subprocess
@@ -34,6 +33,7 @@ _ensure({"cv2": "opencv-python", "PIL": "Pillow", "numpy": "numpy", "sv_ttk": "s
 
 import base64
 import collections
+import concurrent.futures
 import ctypes
 import difflib
 import glob
@@ -44,6 +44,7 @@ import logging
 import logging.handlers
 import os
 import queue
+import random
 import re
 import secrets
 import shutil
@@ -62,7 +63,7 @@ from tkinter import messagebox, ttk
 import cv2
 import numpy as np
 import sv_ttk
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 try:
     import pytesseract
@@ -73,7 +74,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Paths, constants, config
 # ---------------------------------------------------------------------------
-APP_VERSION = 38  # bumped by `python bot.py --publish`; friends get an Update button when GitHub has a higher one
+APP_VERSION = 39  # bumped by `python bot.py --publish`; friends get an Update button when GitHub has a higher one
 APP_ID = "ar5hil.LootFarmer"  # Windows taskbar identity (window + Start menu / desktop shortcuts)
 UPDATE_REPO = "ar5hil/LootFarmer"  # was Geo-Col/LootFarmer (GitHub redirects the old name)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -118,6 +119,9 @@ else:
     # Shipped inside the bot folder so nothing needs installing (used when the configured path doesn't exist)
     BUNDLED = {"adb_path": os.path.join(BASE_DIR, "platform-tools", "adb.exe"),
                "tesseract_path": os.path.join(BASE_DIR, "Tesseract-OCR", "tesseract.exe")}
+OTHER_DEVICE_WAIT = 300  # seconds the bot leaves the village to another device before it reloads
+RANKED_MARK = os.path.join(BASE_DIR, "ranked_battle.mark")  # a ranked attack is running (survives a restart)
+ATTACK_LOG = os.path.join(BASE_DIR, "attack_log.jsonl")  # one line per attack: what auto-tune learns from
 os.makedirs(TEMPLATE_DIR, exist_ok=True)
 NO_WINDOW = 0x08000000 if IS_WIN else 0  # no console flash per adb call
 DETACHED = {"creationflags": 0x00000008} if IS_WIN else {"start_new_session": True}  # outlive this process
@@ -133,6 +137,11 @@ def open_path(path):
         os.startfile(path)  # Windows only
     else:
         subprocess.run(["open" if IS_MAC else "xdg-open", path], check=False)
+
+
+def wheel_units(e):
+    """Lines to scroll: one wheel notch is 120 on Windows, but just a few units on macOS (e.delta / 120 is 0)."""
+    return -e.delta if IS_MAC else int(-e.delta / 120)
 
 
 def emulator_path_ok(path):
@@ -154,6 +163,11 @@ def python_gui_exe():
         exe = exe[:-10] + "pythonw.exe"
     return exe
 
+
+# The bot's own adb server port: BlueStacks ships an older adb (HD-Adb.exe), and two adb versions on the usual port
+# 5037 kill each other's server over and over ('server version doesn't match this client') - endless disconnects.
+ADB_ENV = dict(os.environ, ANDROID_ADB_SERVER_PORT="5038")
+
 BUTTONS = [
     ("attack_button", "Attack! (home screen)"),
     ("attack_button_treasure_hunt", "Attack! Treasure Hunt skin (home screen)"),
@@ -163,20 +177,20 @@ BUTTONS = [
     ("surrender_button", "Surrender / End Battle"),
     ("surrender_confirm_button", "Okay (confirm surrender)"),
     ("return_home_button", "Return Home"),
+    ("ranked_title", "Ranked Battle (title in the attack menu)"),
+    ("ranked_confirm", "Ranked Battle: 'will use one of your remaining attacks' text"),
     ("upgrade_more_button", "Upgrade More (wall selected)  - walls"),
     ("upgrade_more_disabled", "Upgrade More greyed out (only wall of its level)  - walls"),
     ("wall_upgrade_hammers", "Upgrade More bar: double-hammer icon  - walls"),
-    ("wall_gold_upgrade_button", "Upgrade More bar: gold Upgrade  - walls"),
-    ("wall_elixir_upgrade_button", "Upgrade More bar: elixir Upgrade  - walls"),
     ("wall_okay_button", "Upgrade Walls dialog: Okay  - walls"),
     ("confirm_wall_upgrade_button", "Upgrade window: green Confirm  - upgrades"),
     ("building_upgrade_button", "Selected building's Upgrade button  - upgrades"),
-    ("settings_cog_button", "Settings cog (home)  - accounts"),
     ("switch_account_button", "Blue switch-account button  - accounts"),
     ("supercell_id_header", "Supercell ID panel logo  - accounts"),
     ("lab_picker_title", "Lab 'Choose what to upgrade' title  - upgrades"),
     ("guardians_title", "'Guardians' window title  - upgrades"),
     ("reload_game", "'Anyone there?' disconnect: RELOAD GAME (legacy)  - recovery"),
+    ("other_device_text", "'Another device is connecting to this Village.' text  - recovery"),
     ("inactivity_dialog", "'Anyone there?' inactivity dialog box  - recovery"),
     ("inactivity_reload_button", "Inactivity dialog: RELOAD GAME button  - recovery"),
     ("treasure_chest", "Hidden Treasure popup: the chest to tap open  - treasure hunt"),
@@ -187,7 +201,16 @@ BUTTONS = [
     ("bb_return_home", "Builder Base Return Home  - builder base"),
     ("bb_elixir_bubble", "Builder Base elixir bubble  - builder base"),
     ("bb_gold_bubble", "Builder Base gold bubble  - builder base"),
-    ("bb_cart", "The Elixir Cart itself, by the dock  - builder base"),
+    ("bb_cart", "Elixir Cart, full (by the dock)  - builder base"),
+    ("chest_room", "Chest event: the chest room (left wall)  - events"),
+    ("loading_logo", "Loading screen: Clash of Clans logo  - recovery"),
+    ("loading_text", "Loading screen: 'Loading' bar text  - recovery"),
+    ("popup_close", "A window's red X close button  - recovery"),
+    ("all_upgrades_complete", "'All Upgrades Complete' (maxed village)  - upgrades"),
+    ("live_replay", "'Live Replay' (an attack on us, shown at login)  - recovery"),
+    ("replay_return_home", "Return Home after that replay  - recovery"),
+    ("chest_skip", "Chest event: the chest room's Skip  - events"),
+    ("chest_continue", "Chest event: reward Continue  - events"),
     ("bb_cart_title", "Elixir Cart window title  - builder base"),
     ("bb_cart_collect", "Elixir Cart green Collect  - builder base"),
     ("bb_bonus_title", "'Star Bonus!' popup title  - builder base"),
@@ -210,6 +233,8 @@ OCR_REGIONS = [
 POINTS = [
     ("deploy_point", "Troop drop point (line start)"),
     ("deploy_line_end", "Troop line end (same side of the base)"),
+    ("deploy_point_2", "Troop line 2 start (optional, another side)"),
+    ("deploy_line_end_2", "Troop line 2 end (optional)"),
     ("spell_point", "Spell line start (optional)"),
     ("spell_line_end", "Spell line end (optional)"),
     ("bb_deploy_1", "Builder Base troop 1 drop point"),
@@ -228,6 +253,7 @@ STATES = [
     ("continue_button", "TREASURE_REWARD"),  # Hidden Treasure haul: Continue back to the village
     ("treasure_chest", "TREASURE_CHEST"),  # Hidden Treasure popup: tap the chest to open it
     ("next_button", "SCOUT"),
+    ("ranked_confirm", "RANKED_CONFIRM"),  # covers the army screen, whose Attack! still matches behind it
     ("confirm_attack_button", "ARMY"),
     ("find_match_button", "MENU"),
     ("surrender_button", "BATTLE"),
@@ -240,10 +266,11 @@ STATES = [
 ]
 STATE_LABELS = {
     None: "Unknown screen", "HOME": "Home village", "MENU": "Attack menu", "ARMY": "Army screen",
+    "RANKED_CONFIRM": "Ranked Battle: confirm attack",
     "SCOUT": "Scouting base", "BATTLE": "In battle", "CONFIRM": "Surrendering", "END": "Battle over",
     "TREASURE_CHEST": "Hidden Treasure", "TREASURE_REWARD": "Treasure reward",
     "BBHOME": "Builder Base", "BBEND": "Builder Base battle over", "CONNECTION_LOST": "Connection Lost",
-    "INACTIVITY": "Inactivity",
+    "INACTIVITY": "Inactivity", "OTHER_DEVICE": "Open on another device",
 }
 
 DEFAULTS = {
@@ -257,10 +284,13 @@ DEFAULTS = {
     "loot_gold_threshold": 700000,
     "loot_elixir_threshold": 700000,
     "loot_require_both": False,
+    "smart_farm": True,  # skip + surrender by loot per hour, live (attack_log.jsonl); the amounts below = fallback
     "loot_settle_delay": 2.5,
     "loot_recheck_delay": 1.5,
     "loot_max_plausible": 20000000,
     "surrender_damage_threshold": 50,
+    "ranked_battles": True,  # do the Ranked Battle attacks (0/12...) before normal battles
+    "keep_looting_left": 900000,  # gold + elixir still on the base: play on past the surrender point (0 = off)
     "damage_confirm_count": 2,
     "battle_max_wait": 180,
     "battle_countdown_wait": 1.0,
@@ -282,6 +312,7 @@ DEFAULTS = {
     "builder_upgrades_enabled": False,
     "skip_town_hall": True,
     "lab_upgrades_enabled": False,
+    "pets_upgrades_enabled": False,
     "builder_base_enabled": False,  # visit the Builder Base on every account: collect, cart, upgrades, daily stars
     "bb_visit_hours": 3,
     "bb_battle_max_wait": 30,
@@ -291,6 +322,7 @@ DEFAULTS = {
     "bb_lab_upgrades": True,
     "bb_bonus_days": {},  # account -> date its daily Star Bonus was collected (no more attacks that day)
     "bank_spend_threshold": 15000000,
+    "walls_batch": 5,  # Walls mode: farm until this many walls are affordable, then buy them in one go
     "bank_scroll_duration_ms": 600,
     "bank_scroll_delay": 0.6,
     "bank_post_spend_delay": 1.0,
@@ -299,7 +331,7 @@ DEFAULTS = {
     "auto_reload_inactivity": True,  # click RELOAD GAME on the Inactivity ("Anyone there?") dialog
     "gfx_profile": 0,  # which GFX_PROFILES entry BlueStacks runs with; moved on automatically after crashes
     "emulator_exe_path": "",
-    "discord_webhook": "https://discord.com/api/webhooks/1557953409120993289/4ulM8bwj-Gq18IROxwIgjqNYHkJpagYbElXrXXqJ1joHf1vEW49DHXCFwW4eUjQlrKH-",  # the Anywhere link is posted here on every start
+    "discord_webhook": "",  # yours: the Anywhere link + error reports are posted here (blank = nothing is sent)
     "emulator_launch_args": "",
     "coc_package_name": "com.supercell.clashofclans",
     "coc_activity_name": "com.supercell.titan.GameApp",
@@ -330,8 +362,12 @@ DEPLOY_SPEEDS = {"Fastest": (0.0, 0.1), "Fast": (0.05, 0.15), "Normal": (0.12, 0
 # (group, blurb, [(key, label, type)]) - type: bool/int/float/str/"secret", or a tuple of choices (dropdown)
 SETTINGS = [
     ("Loot", "Which bases are worth attacking.", [
+        ("ranked_battles", "Ranked Battle first, until its attacks are all used (no loot check, never surrenders)",
+         bool),
         ("loot_force_attack", "Attack every base (skip loot check)", bool),
         ("loot_require_both", "Require gold AND elixir (off = either)", bool),
+        ("smart_farm", "Smart farming: skip + surrender for the most loot per hour (the amounts below are only "
+                       "used until it has 3 attacks to go on)", bool),
         ("loot_gold_threshold", "Minimum gold", int),
         ("loot_elixir_threshold", "Minimum elixir", int),
         ("loot_settle_delay", "Wait before first read (s)", float),
@@ -346,6 +382,7 @@ SETTINGS = [
         ("hero_ability_delay", "Use abilities this long after deploying (s)", float),
         ("hold_deploy", "Hold-to-deploy (single drop spot only)", bool),
         ("surrender_damage_threshold", "Surrender at damage %", float),
+        ("keep_looting_left", "Play on while this much loot is left and still coming in", int),
         ("damage_confirm_count", "Damage reads in a row", int),
         ("damage_stall_seconds", "Surrender if damage stalls for (s)", float),
         ("battle_max_wait", "Surrender after (s) regardless", float),
@@ -358,8 +395,10 @@ SETTINGS = [
         ("builder_upgrades_enabled", "Builders: upgrade buildings / heroes", bool),
         ("skip_town_hall", "Never upgrade the Town Hall (don't rush)", bool),
         ("lab_upgrades_enabled", "Lab: research troops / spells", bool),
+        ("pets_upgrades_enabled", "Pet House: upgrade pets", bool),
         ("bank_spend_enabled", "Buy walls when storage is full", bool),
         ("bank_spend_threshold", "Spend when storage >=", int),
+        ("walls_batch", "Walls mode: buy once there's enough for N walls", int),
         ("bank_scroll_duration_ms", "List swipe duration (ms)", int),
         ("bank_scroll_delay", "Pause after swipe (s)", float),
         ("bank_post_spend_delay", "Pause after purchase (s)", float),
@@ -415,8 +454,12 @@ SETTINGS = [
     ]),
 ]
 
-RUNTIME_KEYS = ("scans", "plans", "account_tags", "_last_account_idx", "loot_rate", "line_view", "ui_mode",
-                "sc_of_tag", "shortcuts_v")  # saved by the bot, not settings
+# 1920x1080 boxes of the redesigned UI (Oct 2026): storage bars top-right, available loot top-left while scouting
+NEW_UI_REGIONS = {"bank_gold_region": [1446, 22, 1924, 95], "bank_elixir_region": [1508, 98, 1907, 165],
+                  "bank_dark_region": [1610, 170, 1840, 235], "loot_gold_region": [81, 135, 405, 180],
+                  "loot_elixir_region": [81, 186, 405, 232]}
+RUNTIME_KEYS = ("rotation_accounts", "ui_v", "scans", "plans", "account_tags", "_last_account_idx", "loot_rate", "line_view", "ui_mode",
+                "sc_of_tag", "shortcuts_v", "sc_accounts", "lifetime_loot")  # saved by the bot, not settings
 # Rarely-touched tuning: shown under 'Show advanced settings'
 ADVANCED = {"loot_settle_delay", "loot_recheck_delay", "loot_max_plausible", "hold_deploy", "damage_confirm_count",
             "timer_poll_interval", "hold_ms_per_troop",
@@ -448,11 +491,13 @@ def load_config():
         cfg[k] = {a: v for a, v in (cfg.get(k) or {}).items() if a not in ("", "?") and not misread(a)}
     for k in ("coords", "ocr_regions", "fixed_points"):
         cfg[k] = cfg.get(k) or {}
+    if cfg.get("ui_v", 0) < 2:  # Clash's October 2026 redesign moved the numbers: these boxes are the same for everyone
+        cfg["ocr_regions"].update(NEW_UI_REGIONS)
+        cfg["ui_v"] = 2
     for k, path in BUNDLED.items():
         if not (cfg.get(k) and os.path.exists(cfg[k])) and os.path.exists(path):
             cfg[k] = path
     cfg["bb_bonus_days"] = dict(cfg.get("bb_bonus_days") or {})
-    cfg["discord_webhook"] = cfg.get("discord_webhook") or DEFAULTS["discord_webhook"]  # blank saved = the built-in
     player = r"C:\Program Files\BlueStacks_nxt\HD-Player.exe" if IS_WIN else BS_APP_MAC
     if not emulator_path_ok(cfg.get("emulator_exe_path") or "") and emulator_path_ok(player):
         cfg["emulator_exe_path"] = player  # so crash recovery can restart BlueStacks
@@ -489,6 +534,16 @@ def tpath(name):
     return os.path.join(TEMPLATE_DIR, f"{name}.png")
 
 
+def user_tpath(name):
+    """Where Setup saves a button the user captured: an extra look (Vision loads '<name>_alt*'), never overwritten
+    by an update, which only replaces the published '<name>.png'."""
+    return tpath(name + "_alt_user")
+
+
+def has_template(name):
+    return os.path.exists(tpath(name)) or os.path.exists(user_tpath(name))
+
+
 log_file = logging.getLogger("lootfarmer")
 log_file.setLevel(logging.INFO)
 _fh = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=2_000_000, backupCount=2, encoding="utf-8")
@@ -499,6 +554,16 @@ log_file.addHandler(_fh)
 # ---------------------------------------------------------------------------
 # ADB
 # ---------------------------------------------------------------------------
+# every adb command of a home attack, timed (start offset, how long adb took): debug_taps/<time>.txt with the
+# before/after pictures beside it. Shows a tap that lagged, a hero card that was never tapped, taps that overlap.
+TAP_REC = {"f": None, "t0": 0.0}
+
+
+def tap_note(text):
+    if TAP_REC["f"]:
+        TAP_REC["f"].write(f"{time.time() - TAP_REC['t0']:8.3f}        # {text}\n")
+
+
 class ADBError(Exception):
     pass
 
@@ -539,7 +604,8 @@ class ADB:
 
     def run(self, *a, timeout=15):
         try:
-            return subprocess.run(self._cmd(*a), capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
+            return subprocess.run(self._cmd(*a), capture_output=True, timeout=timeout, creationflags=NO_WINDOW,
+                                  env=ADB_ENV)
         except FileNotFoundError:
             raise ADBError(f"adb.exe not found at '{self.path}'")
         except OSError as e:
@@ -550,7 +616,7 @@ class ADB:
     def host(self, *a, timeout=15):
         try:
             r = subprocess.run([self.path, *a], capture_output=True, text=True, timeout=timeout,
-                               creationflags=NO_WINDOW)
+                               creationflags=NO_WINDOW, env=ADB_ENV)
         except FileNotFoundError:
             raise ADBError(f"adb.exe not found at '{self.path}'")
         except OSError as e:
@@ -583,7 +649,7 @@ class ADB:
             if self._sh is None or self._sh.poll() is not None:
                 try:
                     self._sh = subprocess.Popen(self._cmd("shell"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+                                                stderr=subprocess.STDOUT, creationflags=NO_WINDOW, env=ADB_ENV)
                 except OSError as e:
                     raise ADBError(f"couldn't start adb shell: {e}")
                 self._q = queue.Queue()
@@ -614,6 +680,15 @@ class ADB:
                 out.append(s)
 
     def shell(self, cmd, timeout=10):
+        if TAP_REC["f"]:
+            t = time.time()
+            try:
+                return self._shell(cmd, timeout)
+            finally:
+                TAP_REC["f"].write(f"{t - TAP_REC['t0']:8.3f} {time.time() - t:6.3f}s {cmd}\n")
+        return self._shell(cmd, timeout)
+
+    def _shell(self, cmd, timeout):
         if self._persist_ok:
             try:
                 out = self._persistent(cmd, timeout)
@@ -629,19 +704,18 @@ class ADB:
         return r.stdout.decode(errors="replace")
 
     def screenshot(self):
-        img = decode_raw(self.run("exec-out", "screencap", timeout=20).stdout)  # slow while the emulator boots
+        r = self.run("exec-out", "screencap", timeout=20)  # slow while the emulator boots
+        img = decode_raw(r.stdout)
         if img is None:
-            png = self.run("exec-out", "screencap", "-p", timeout=10).stdout
-            img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR) if png else None
-        if img is None:
-            raise ADBError("screenshot failed - is the emulator running?")
+            r = self.run("exec-out", "screencap", "-p", timeout=10)
+            img = cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR) if r.stdout else None
+        if img is None:  # adb's own reason ('device offline', "device '...' not found") says what to fix
+            why = r.stderr.decode(errors="replace").strip()[:120]
+            raise ADBError(f"screenshot failed ({why or 'no image'}) - is the emulator running?")
         return img
 
     def tap(self, x, y):
         self.shell(f"input tap {int(x)} {int(y)}")
-
-    def taps(self, x, y, n):
-        self.shell("; ".join([f"input tap {int(x)} {int(y)}"] * n), timeout=10 + n)
 
     def swipe(self, x1, y1, x2, y2, ms):
         self.shell(f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}", timeout=10 + ms / 1000)
@@ -662,11 +736,30 @@ class ADB:
 SCALE = 0.5  # match at half resolution: ~4x faster, still precise to a couple of px
 
 
+# every template detect() looks for, so they can be matched all at once
+DETECT_NAMES = ["other_device_text", "connection_lost_dialog", "connection_lost_try_again_button", "inactivity_dialog",
+                "inactivity_reload_button", "reload_game", "wall_okay_button"] + [n for n, _ in STATES]
+
+
 class Vision:
     def __init__(self, tdir=TEMPLATE_DIR):
         self.tdir = tdir
-        self._t = {}
+        self._t, self._alts = {}, {}
         self._frame = self._small = None
+        self._scores = (None, {})  # (frame, {name: score}) found ahead of time by prefetch
+        self._pool = concurrent.futures.ThreadPoolExecutor(8)
+
+    def prefetch(self, frame, names):
+        """Match several buttons at once (OpenCV releases the GIL: ~3x faster than one after another); score()
+        then just looks them up for this frame."""
+        self._shrink(frame)
+        self._scores = (frame, dict(zip(names, self._pool.map(lambda n: self._match(frame, n), names))))
+
+    def _shrink(self, frame):
+        if self._frame is not frame:
+            self._frame, self._small = frame, cv2.resize(frame, None, fx=SCALE, fy=SCALE,
+                                                         interpolation=cv2.INTER_AREA)
+        return self._small
 
     def template(self, name):
         p = os.path.join(self.tdir, f"{name}.png")
@@ -684,14 +777,22 @@ class Vision:
         return c
 
     def score(self, frame, name):
-        """(score, cx, cy) of the best match in full-res coords, or None if no template."""
+        known, scores = self._scores
+        return scores[name] if known is frame and name in scores else self._match(frame, name)
+
+    def _match(self, frame, name):
+        """(score, cx, cy) of the best match in full-res coords, or None if no template. '<name>_alt*' templates
+        are other looks of the same button (Attack! with an event chest on it, Claim Reward for Return Home...)."""
+        alts = [n[:-4] for n in self._alts.setdefault(name, sorted(
+            os.path.basename(f) for f in glob.glob(os.path.join(self.tdir, name + "_alt*.png"))))]
+        found = [r for r in [self._score(frame, name)] + [self._score(frame, n) for n in alts] if r]
+        return max(found) if found else None
+
+    def _score(self, frame, name):
         t = self.template(name)
         if t is None:
             return None
-        if self._frame is not frame:
-            self._frame, self._small = frame, cv2.resize(frame, None, fx=SCALE, fy=SCALE,
-                                                         interpolation=cv2.INTER_AREA)
-        s, tt = self._small, t[2]
+        s, tt = self._shrink(frame), t[2]
         if tt.shape[0] > s.shape[0] or tt.shape[1] > s.shape[1]:
             return None
         _, v, _, loc = cv2.minMaxLoc(cv2.matchTemplate(s, tt, cv2.TM_CCOEFF_NORMED))
@@ -763,6 +864,14 @@ GROQ_SCREENS = {"home": "HOME", "attack_menu": "MENU", "army": "ARMY", "scouting
 # Never let the AI tap anything that could spend gems/money.
 GROQ_BLOCKED = ("gem", "buy", "purchase", "shop", "offer", "boost", "upgrade", "train", "pass", "spend",
                 "$", "\u00a3", "\u20ac", "pay", "store")
+# The only buttons the AI may tap on a popup: ones that close it. 'Okay' / 'Confirm' can confirm a gem spend, and
+# the AI's own words can't be trusted to say so - anything else gets Back.
+GROQ_TAPS = ("x", "close", "later", "cancel", "reload", "reload game", "try again", "not now", "no thanks")
+
+
+def groq_tap_ok(target, reason):
+    return target.strip(" '\"!.").lower() in GROQ_TAPS and not any(
+        w in (target + " " + reason).lower() for w in GROQ_BLOCKED)
 
 RESCUE_PROMPT = """This is a WxH screenshot of Clash of Clans running in an emulator, sent by a bot that \
 farms loot. The bot doesn't recognise this screen. Reply with ONLY this JSON:
@@ -772,7 +881,8 @@ farms loot. The bot doesn't recognise this screen. Reply with ONLY this JSON:
 "Attack!" (bottom-left); attack_menu = "Find a Match"; army = green "Attack!"; scouting = "Next"; \
 battle = "Surrender" or "End Battle"; surrender_dialog = "Okay"; battle_end = "Return Home".
 Loading / connecting / clouds: action "wait". Any popup, news, reward, event, offer or dialog: action "tap" \
-on its close "X", "Okay", "Close", "Later", "Continue", "Reload" or "Try Again". Exit-game dialog: tap "Cancel".
+on its close "X", "Close", "Later", "Reload" or "Try Again" (put that exact word in "target"); if it has none of \
+those, action "back". Exit-game dialog: tap "Cancel".
 NEVER tap anything that spends gems or money or says Buy, Purchase, Shop, Boost, Upgrade or Train.
 Black, frozen, Android home screen, crash dialog or not Clash of Clans: action "relaunch"."""
 LOOT_PROMPT = """Clash of Clans scouting screen. Read the "Available Loot" numbers at the top-left: first row \
@@ -843,6 +953,8 @@ def read_digit_blobs(mask, suffix_ok=False):
         return None
     cy = np.median([st[i, 1] + st[i, 3] / 2 for i in comps])  # one text line: drop shapes above/below it
     comps = sorted((i for i in comps if abs(st[i, 1] + st[i, 3] / 2 - cy) <= 0.5 * h), key=lambda i: st[i, 0])
+    if not comps:  # nothing on one line (e.g. the loot numbers not drawn yet)
+        return None
     runs, cur = [], [comps[0]]
     for a, b in zip(comps, comps[1:]):  # split where the gap is wider than a digit (e.g. before the icon)
         if st[b, 0] - (st[a, 0] + st[a, 2]) <= h:
@@ -874,6 +986,17 @@ def damage_percent(frame, bbox):
     return v if v is not None and v <= 100 else None
 
 
+def button_price(frame, bbox):
+    """The price on a green Confirm button: yellow when a discount applies (the old price is then printed under it,
+    struck out, in white - that one must never be taken for the price), else white."""
+    c = crop(frame, bbox, 0)
+    if c is None:
+        return None
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    yellow = read_digit_blobs((hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 35) & (hsv[:, :, 1] > 120) & (hsv[:, :, 2] > 200))
+    return yellow or white_number(frame, bbox)
+
+
 def white_number(frame, bbox):
     """The game's white counter digits (storage bars). Near-white is relative to the brightest pixel, so
     dimmed screens work too. 10/10 on real screenshots."""
@@ -881,62 +1004,88 @@ def white_number(frame, bbox):
     if c is None:
         return None
     hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
-    return read_digit_blobs((hsv[:, :, 2] > hsv[:, :, 2].max() * 0.8) & (hsv[:, :, 1] < 70))
+    v = read_digit_blobs((hsv[:, :, 2] > hsv[:, :, 2].max() * 0.8) & (hsv[:, :, 1] < 70))
+    if v is None:  # a bar's pale fill behind the digits (a fuller storage) merges with them: only near-pure white
+        v = read_digit_blobs((hsv[:, :, 2] > 235) & (hsv[:, :, 1] < 35))
+    return v
+
+
+_PANEL = None
 
 
 def panel_box(frame):
-    """The builder/lab dropdown list has a pure-white 2px border: columns white for a long vertical run.
-    Returns (x0, x1, y0, y1) of its inside, or None if no list is open."""
-    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    cols = np.where((g >= 245).sum(axis=0) > g.shape[0] * 0.3)[0]
-    if len(cols) < 2:
+    """The upgrade panel (Build button: builders / lab / pets tabs) on the right: (x0, x1, y0, y1) of its list
+    area, or None. Told by its red X at the top-right - and only when nothing covers it (an upgrade window on
+    top dims it to half brightness)."""
+    global _PANEL
+    _PANEL = _PANEL or Vision()
+    hit = _PANEL.find(frame, "panel_close", 0.85)
+    k = frame.shape[1] / 1920
+    if not hit or hit[0] < 1840 * k or hit[1] > 70 * k or not _PANEL.undimmed(frame, "panel_close", hit):
         return None
-    right = cols[cols - cols[0] >= 250]  # the list's right border is the NEXT long white column, not the last
-    if len(right) == 0:                  # (the Builder Base has a white edge at the far right of the screen)
-        return None
-    x0, x1 = int(cols[0]), int(right[0])
-    ys = np.where(g[:, x0] >= 245)[0]
-    # the longest unbroken run is the list's own border (a button card below can line up with it)
-    runs = np.split(ys, np.where(np.diff(ys) > 3)[0] + 1)
-    run = max(runs, key=len)
-    return x0 + 3, x1 - 2, int(run[0]) + 3, int(run[-1]) - 2
+    return int(1412 * k), int(1912 * k), int(60 * k), int(945 * k)
 
 
 # Top bar counters sit in fixed places (1920x1080 layout) whatever icon/skin shows (builder, goblin, ...).
-TOP_BAR = {"lab": ((662, 61), (680, 30, 820, 95), (600, 20, 680, 105)),
-           "builder": ((902, 70), (955, 30, 1060, 95), (840, 20, 920, 105)),  # tap point, counter, icon
-           "bb_lab": ((860, 60), (840, 30, 940, 95), (750, 20, 830, 105)),
-           "bb_builder": ((1040, 60), (1080, 30, 1185, 95), (990, 20, 1075, 105))}
-KIND_NAMES = {"builder": "Builder", "lab": "Lab", "bb_builder": "Builder Base builder", "bb_lab": "Star Lab"}
-BB_STARS = (95, 866, 200, 910)  # the 'x/y' daily star counter on the Builder Base Attack button
+# (redesign: both counters sit above the Build button, which opens one panel with a tab per kind)
+TOP_BAR = {"lab": ((1794, 960), (1793, 812, 1877, 856), (1805, 762, 1865, 814)),
+           "builder": ((1794, 960), (1700, 812, 1782, 856), (1712, 762, 1772, 814)),  # tap point, counter, icon
+           "bb_lab": ((1794, 960), (1793, 812, 1877, 856), (1805, 762, 1865, 814)),
+           "bb_builder": ((1794, 960), (1700, 812, 1782, 856), (1712, 762, 1772, 814))}
+KIND_NAMES = {"builder": "Builder", "lab": "Lab", "pets": "Pet House", "bb_builder": "Builder Base builder",
+              "bb_lab": "Star Lab"}
+BB_STARS = (85, 806, 225, 848)  # the 'x/y' daily star counter above the Builder Base Battle button
+
+
+# The panel's tabs (1920x1080): home has builders / lab / blacksmith / pets, the Builder Base builders / Star Lab
+LIST_TABS = {"builder": (1466, 1010), "lab": (1596, 1010), "pets": (1846, 1010),
+             "bb_builder": (1532, 1010), "bb_lab": (1790, 1010)}
 
 
 def top_bar(frame, kind):
-    """(tap point, counter box) of the lab or builder counter, scaled to this screen."""
+    """(the list, counter box) of the lab or builder counter, scaled to this screen. The list is ('list', kind):
+    Bot.tap() opens the panel on that kind's tab, or closes the panel if it's open."""
     k = frame.shape[1] / 1920
-    (x, y), box, _ = TOP_BAR[kind]
-    return (int(x * k), int(y * k)), tuple(int(v * k) for v in box)
+    box = TOP_BAR[kind][1] if kind in TOP_BAR else (0, 0, 1, 1)
+    return ("list", kind), tuple(int(v * k) for v in box)
+
+
+def face_in(frame, box, name, conf=0.75):
+    """A small face template (goblin) inside a box of the screen."""
+    x0, y0, x1, y1 = box
+    c = crop(frame, (x0 - 15, y0 - 15, x1 + 15, y1 + 15), 0)
+    t = _GOBLIN.template(name)
+    if c is None or t is None or c.shape[0] < t[2].shape[0] * 2 or c.shape[1] < t[2].shape[1] * 2:
+        return False
+    return float(cv2.matchTemplate(cv2.resize(c, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_AREA), t[2],
+                                   cv2.TM_CCOEFF_NORMED).max()) >= conf
+
+
+_GOBLIN = Vision()
 
 
 def goblin_icon(frame, kind):
     """The game shows the green goblin face on a counter only when the normal builders / researcher are all
-    busy and just the goblin (costs gems) is free. Measured: goblin 0.33-0.36 green, normal icons <=0.12."""
-    k = frame.shape[1] / 1920
-    c = crop(frame, tuple(int(v * k) for v in TOP_BAR[kind][2]), 0)
-    if c is None:
+    busy and just the goblin (costs gems) is free. The counters sit on see-through backing (grass shows
+    through), so it's matched by its face, not by colour."""
+    if kind not in TOP_BAR:
         return False
-    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
-    return float(((hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 80) & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 90)).mean()) > 0.22
+    k = frame.shape[1] / 1920
+    return face_in(frame, tuple(int(v * k) for v in TOP_BAR[kind][2]), "goblin_face")
 
 
-def read_counter(frame, box):
-    """'3/5' -> (3, 5). Anything that isn't a digit (the icon, the '/') splits the groups."""
+def read_counter(frame, box, cream=False):
+    """'3/5' -> (3, 5). Anything that isn't a digit (the icon, the '/') splits the groups.
+    cream: yellowish digits on an orange button instead of white ones. Brightness is judged against the box's own
+    brightest pixel: the game sometimes dims the whole menu."""
     glyphs = digit_glyphs()
     c = crop(frame, box, 0)
     if c is None or glyphs is None:
         return None
     hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
-    m = ((hsv[:, :, 2] > hsv[:, :, 2].max() * 0.8) & (hsv[:, :, 1] < 70)).astype(np.uint8)
+    m = ((hsv[:, :, 2] > hsv[:, :, 2].max() * 0.91) & (hsv[:, :, 1] >= 25) & (hsv[:, :, 1] <= 160) & (hsv[:, :, 0] >= 20)
+         & (hsv[:, :, 0] <= 45) if cream else
+         (hsv[:, :, 2] > hsv[:, :, 2].max() * 0.8) & (hsv[:, :, 1] < 70)).astype(np.uint8)
     n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
     groups, cur = [], ""
     for i in sorted((i for i in range(1, n) if st[i, 3] >= m.shape[0] * 0.3), key=lambda i: st[i, 0]):
@@ -953,6 +1102,25 @@ def read_counter(frame, box):
     return (int(groups[0]), int(groups[1])) if len(groups) == 2 else None
 
 
+def ranked_battle(frame, title):
+    """Attack menu, 'Ranked Battle' found at title: ((done, total), where its Find a Match is), or None if the
+    '3/12' under it can't be read."""
+    k, (x, y) = frame.shape[1] / 1920, title
+    box = tuple(int(v) for v in (x - 117 * k, y + 117 * k, x + 98 * k, y + 171 * k))
+    c = read_counter(frame, box, cream=True)
+    if not c:  # all used: no button any more, 'Attacks Completed! 12/12' in white
+        c = read_counter(frame, box)
+        c = c if c and c[0] == c[1] else None
+    return (c, (x, int(y + 90 * k))) if c and 0 <= c[0] <= c[1] and c[1] else None
+
+
+def brighten(frame):
+    """The game sometimes draws everything at ~78% brightness (until it's restarted): scale it back up. Bright
+    frames come back as they are."""
+    top = float(np.percentile(frame[::4, ::4].max(axis=2), 99.9))
+    return cv2.convertScaleAbs(frame, alpha=255 / top) if 120 < top < 240 else frame
+
+
 def troop_bar(frame):
     """Cards on the battle bar, left to right: [(x, y, kind, count)]. Each card is found by its dark
     outline (two tall vertical edges one card-width apart). kind: 'troop' (blue card with a count),
@@ -962,6 +1130,7 @@ def troop_bar(frame):
     glyphs = digit_glyphs()
     if glyphs is None:
         return []  # templates/digits.png missing
+    frame = brighten(frame)
     H, W = frame.shape[:2]
     ya, yb = int(H * 0.833), int(H * 0.972)
     g = cv2.cvtColor(frame[ya:yb], cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -1014,7 +1183,8 @@ def troop_bar(frame):
             x, y, w, h = st[i, :4]
             if 0.013 * H <= h <= 0.02 * H and 3 <= w <= 0.016 * W:
                 around = cc[max(0, y - 4):y + h + 4, max(0, x - 4):x + w + 4]
-                if float(around[:, :, 2][around[:, :, 2] <= 200].mean()) < 110:
+                dark = around[:, :, 2][around[:, :, 2] <= 200]
+                if dark.size and float(dark.mean()) < 110:
                     return True
         return False
 
@@ -1027,6 +1197,9 @@ def troop_bar(frame):
         cnt = number(top, top + 50, a + (b - a) // 3, b - 4, 18)  # 'x16' at the top-right, after the 'x'
         if cnt is None:  # a selected card sits ~15px higher
             cnt = number(top - int(H * 0.017), top + 35, a + (b - a) // 3, b - 4, 18)
+        if cnt is None:  # busy card art (Lightning's bolts) can put an 'edge' inside the card, cutting the count
+            cnt = number(top, top + 50, a + (b - a) // 3, min(W, b + int(W * 0.007)), 18)  # off: a spell without a
+            # count would pass for a hero (tapped once as an 'ability' instead of cast)
         if grey.mean() > 0.4:
             kind = "used"
         elif cnt is None and (colored.mean() < 0.2 or not level_badge(a, b)):  # a count = a real card (event
@@ -1040,24 +1213,10 @@ def troop_bar(frame):
             hh = cv2.cvtColor(frame[top:top + 45, a + 6:a + (b - a) // 3], cv2.COLOR_BGR2HSV)
             hdr = hh[:, :, 0][(hh[:, :, 1] > 90) & (hh[:, :, 2] > 90)]
             hue = np.median(hdr) if len(hdr) else 0  # blue troop ~104, purple spell ~126, red SUPER troop ~179
-            kind = "spell" if 115 <= hue <= 150 else "troop"
+            kind = "spell" if 115 <= hue <= 150 and cnt <= 15 else "troop"  # (no spell card holds more: a selected
+            # troop card's glow can look purple)
         out.append(((a + b) // 2, (ya + yb) // 2, kind, cnt))
     return out
-
-
-def confirm_price(frame, hit):
-    """Price on the upgrade window's green Confirm (hit = its 'Confirm' label). White normally; yellow when a
-    discount applies - then the old price is printed struck-out underneath, so only the line right under the
-    label is read."""
-    k = frame.shape[1] / 1920
-    v = white_number(frame, (hit[0] - int(160 * k), hit[1] + int(12 * k), hit[0] + int(130 * k), hit[1] + int(75 * k)))
-    if v:
-        return v
-    c = crop(frame, (hit[0] - int(160 * k), hit[1] + int(8 * k), hit[0] + int(130 * k), hit[1] + int(56 * k)), 0)
-    if c is None:
-        return None
-    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
-    return read_digit_blobs((hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 35) & (hsv[:, :, 1] > 120) & (hsv[:, :, 2] > 200))
 
 
 # Built-in categories (lower-case, matched fuzzily). Anything not here is 'other'.
@@ -1079,7 +1238,7 @@ UPGRADE_CATEGORIES = {
                   "dark elixir storage", "gem mine"],
     "town hall": ["town hall", "builder hall"],
 }
-# Builder Base: without a list of your own, go for the Builder Hall and the 6th builder (O.T.T.O / B.O.B's hut) first
+# Builder Base without a plan of your own: these key buildings first (then the priciest affordable)
 BB_DEFAULT_ROWS = [{"name": n, "base": "builder", "th": ""} for n in
                    ("builder hall", "ottos outpost", "battle machine", "battle copter", "builder barracks",
                     "star laboratory", "clock tower")]
@@ -1191,12 +1350,17 @@ NO_WIKI = ("blacksmith", "reinforcement camp")  # real buildings without wiki da
 
 def is_wall(name):
     """'Wall', 'Wall x28', "': Wall x2" - never bought from the builder list (walls have their own routine)."""
-    return bool(re.fullmatch(r"walls?( x\w*)?", norm_name(name)))  # 'Wall xI50' = OCR'd 'Wall x150'
+    # 'Wall x 55' - the count is often OCR'd as letters ('Wall x SS', 'Wall x I50'); never 'Wall Wrecker'
+    return bool(re.fullmatch(r"\W*walls?\W*(x\s*\S{1,4})?\W*", (name or "").lower()))  # ('Wall x $4')
 
 
 def count_of(name):
-    m = re.search(r"x\s*(\d+)\s*$", name.strip(), re.I)
-    return int(m.group(1)) if m else 1
+    """'Wall x 19' -> 19 ('x S' -> 5: the game's 5 / 0 / 1 / 8 read as S / O / I / B); no count -> 1."""
+    m = re.search(r"x\s*([\dSOIlB]{1,4})\s*$", name.strip(), re.I)
+    if not m:
+        return 1
+    d = m.group(1).translate(str.maketrans("SsOoIlB", "5500118"))
+    return int(d) if d.isdigit() else 1
 
 
 def time_to_max(sd, base):
@@ -1232,6 +1396,17 @@ def walls_left(sd):
     return counts, mx, todo, cost
 
 
+def clipboard_usable():
+    """False while Windows can't hand out its clipboard - e.g. the PC is locked (then the export can't arrive)."""
+    if not IS_WIN:
+        return True
+    try:
+        return subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"], capture_output=True,
+                              text=True, timeout=15, creationflags=NO_WINDOW).returncode == 0
+    except Exception:
+        return False
+
+
 def read_clipboard():
     """Read the host clipboard where BlueStacks syncs the Android data export."""
     if sys.platform == "darwin":
@@ -1244,6 +1419,17 @@ def read_clipboard():
         return subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW).stdout or ""
     except Exception as e:
         log_file.info(f"Host clipboard read failed: {e}")
+        return ""
+
+
+def parcel_json(out):
+    """The JSON object in a 'service call clipboard' reply (a hex dump of UTF-16 text), '' if none."""
+    raw = b"".join(struct.pack("<I", int(w, 16)) for w in re.findall(r"\b([0-9a-f]{8})\b", out or ""))
+    txt = raw.decode("utf-16-le", "ignore")
+    i = txt.find('{"')
+    try:
+        return json.dumps(json.JSONDecoder().raw_decode(txt[i:])[0]) if i >= 0 else ""
+    except ValueError:
         return ""
 
 
@@ -1271,7 +1457,7 @@ def settings_tag(frame):
     if not HAVE_TESS:
         return None
     k = frame.shape[1] / 1920
-    g = cv2.cvtColor(frame[int(226 * k):int(262 * k), int(860 * k):int(1120 * k)], cv2.COLOR_BGR2GRAY)
+    g = cv2.cvtColor(frame[int(209 * k):int(241 * k), int(870 * k):int(1060 * k)], cv2.COLOR_BGR2GRAY)
     try:
         t = pytesseract.image_to_string(cv2.resize(g, None, fx=3, fy=3), timeout=5,
                                         config="--psm 7 -c tessedit_char_whitelist=#0289PYLQGRJCUV").strip()
@@ -1288,7 +1474,7 @@ def settings_name(frame):
     if not HAVE_TESS:
         return None
     k = frame.shape[1] / 1920
-    g = cv2.cvtColor(frame[int(188 * k):int(228 * k), int(860 * k):int(1180 * k)], cv2.COLOR_BGR2GRAY)
+    g = cv2.cvtColor(frame[int(166 * k):int(206 * k), int(870 * k):int(1100 * k)], cv2.COLOR_BGR2GRAY)
     try:  # plain greyscale reads this chunky font best (binarising it made 'GeoCol2' into 'GeaCol2d')
         words = pytesseract.image_to_string(cv2.resize(g, None, fx=3, fy=3), config="--psm 7", timeout=5).split()
     except Exception:
@@ -1316,77 +1502,170 @@ def export_items(data):
     return out
 
 
-def available_slots(frame):
-    """(normal, goblin) free slots from an open builder/lab list's 'Available!' rows. The goblin builder /
-    researcher (costs gems) has a green face next to its row; the normal builder/researcher doesn't."""
-    box = panel_box(frame)
-    if not box or not HAVE_TESS:
-        return 0, 0
-    x0, x1, y0, y1 = box
-    c = frame[y0:y1, x0:x1]
+def load_attacks():
+    """attack_log.jsonl's records (unreadable lines skipped)."""
+    out = []
     try:
-        d = pytesseract.image_to_data(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY), config="--psm 11",
-                                      output_type=pytesseract.Output.DICT, timeout=10)
-    except Exception:
+        with open(ATTACK_LOG, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def farm_model(recs):
+    """What the last 40 attacks say: {'rate': loot (gold + elixir) a second over the whole attack cycle - searching,
+    the battle, home again; 't_att': seconds an attack takes from the moment it's chosen; 'share', 'bonus': what an
+    attack gets from a base offering L - share * L + bonus (the league win bonus); 'n'}. None with under 3."""
+    recs = [r for r in recs if r.get("gain") and r.get("offered") and None not in r["offered"] and r.get("time")
+            and r.get("home") and 0 < r["home"] - r["time"] < 400][-40:]
+    if len(recs) < 3:
+        return None
+    med = lambda xs, d: sorted(xs)[len(xs) // 2] if xs else d
+    around = med([r["t0"] - q["home"] for q, r in zip(recs, recs[1:]) if r.get("t0") and 0 < r["t0"] - q["home"] < 120],
+                 20)  # home again -> the next search started
+    t_att = med([r["home"] - r["time"] for r in recs], 60) + around
+    gains = [r["gain"][0] + r["gain"][1] for r in recs]
+    offers = [sum(r["offered"]) for r in recs]
+    cycle = sum((r.get("search_s") or 0) + r["home"] - r["time"] + around for r in recs)
+    mx, my = sum(offers) / len(offers), sum(gains) / len(gains)
+    var = sum((x - mx) ** 2 for x in offers)
+    share = sum((x - mx) * (y - my) for x, y in zip(offers, gains)) / var if var else (my / mx if mx else 0.7)
+    share = min(1.5, max(0.2, share))
+    return {"rate": sum(gains) / cycle, "t_att": t_att, "share": share, "bonus": max(0.0, my - share * mx),
+            "n": len(recs)}
+
+
+def smart_text(m):
+    if not m:
+        return "ON · learning: it decides by itself after 3 attacks (your own settings until then)"
+    per_min = lambda v: f"{v * 60 / 1e6:.1f}M"
+    return (f"ON · attacks bases worth {smart_min(m) / 1e6:.2f}M+ · leaves when looting < {per_min(m['rate'])}/min · "
+            f"~{m['rate'] * 3600 / 1e6:.0f}M/h ({m['n']} attacks)")
+
+
+def smart_min(m):
+    """The least gold + elixir a base must offer to beat the farming rate: what attacking it would bring
+    (share * L + bonus) against what the same time brings on average (rate * the attack's time)."""
+    return max(0.0, (m["rate"] * m["t_att"] - m["bonus"]) / m["share"])
+
+
+def available_slots(frame, kind):
+    """(normal, goblin) free slots, from the open panel's tab for this kind: its 'free/total' counter, and its
+    icon - the green goblin face when only the (gem-costing) goblin builder / researcher is free."""
+    if not panel_box(frame):
         return 0, 0
-    normal = goblin = 0
-    for i, t in enumerate(d["text"]):
-        if t.lower().startswith("availab"):
-            x, y, h = d["left"][i], d["top"][i], d["height"][i]
-            face = cv2.cvtColor(c[max(0, y - 15):y + h + 15, max(0, x - 80):max(1, x - 8)], cv2.COLOR_BGR2HSV)
-            green = ((face[:, :, 0] >= 30) & (face[:, :, 0] <= 85) & (face[:, :, 1] > 80) & (face[:, :, 2] > 80))
-            if green.size and green.mean() > 0.15:  # measured: goblin ~0.3, normal faces <0.05
-                goblin += 1
-            else:
-                normal += 1
-    return normal, goblin
+    k = frame.shape[1] / 1920
+    x, y = LIST_TABS[kind]
+    c = read_counter(frame, tuple(int(v * k) for v in (x - 55, y + 2, x + 55, y + 42)))
+    free = c[0] if c else 0
+    if face_in(frame, tuple(int(v * k) for v in (x - 32, y - 42, x + 32, y)), "goblin_tab"):
+        return 0, free
+    return free, 0
 
 
-def list_rows(frame):
-    """Rows of an open builder/lab list: [(name, price, affordable, (x, y))]. Prices are white when you can
-    afford them and red when you can't; section headers are green; in-progress rows show a timer next to a
-    green progress bar and are skipped."""
+def list_rows(frame, keep=None):
+    """Rows of the open upgrade panel: [(name, price, affordable, (x, y))]. Each row is a card: name (white;
+    green = a new building to place, returned as 'New ...'), timer, and the price under it - white when you can
+    afford it, red when you can't. Upgrades in progress (green bars) and section headers have no price.
+    keep(price) False: that row's name isn't read (Tesseract is the slow part) - it comes back as None."""
     box = panel_box(frame)
     if not box or not HAVE_TESS:
         return []
     x0, x1, py0, py1 = box
+    k = frame.shape[1] / 1920
     c = frame[py0:py1, x0:x1]
     hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    ref = int(hsv[:, :, 2][hsv[:, :, 1] < 60].max(initial=0))
+    if 0 < ref < 250:  # a dimmed screen (white text at ~178 on BlueStacks Air): stretch back to full brightness
+        c = cv2.convertScaleAbs(c, alpha=255 / ref)
+        hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
     b, g, r = (c[:, :, i].astype(int) for i in range(3))
     white = (hsv[:, :, 2] > 190) & (hsv[:, :, 1] < 60)
     red = (r > 170) & (r - g > 90) & (r - b > 60)
-    green = (g > 170) & (g - r > 40) & (g - b > 60)
-    W, H = x1 - x0, py1 - py0
-    split = int(W * 0.62)
-    prof = (white | red)[:, :split].sum(axis=1)
-    out, y = [], 0
+    green = (g > 150) & (g - r > 30) & (g - b > 60)
+    pc0, pc1, nx0, nx1 = (int(v * k) for v in (288, 466, 80, 330))  # price column / name column, in the panel
+    prof = (white | red)[:, pc0:pc1].sum(axis=1)
+    out, y, H = [], 0, c.shape[0]
     while y < H:
         if prof[y] <= 3:
             y += 1
             continue
+        ya = y
+        while y < H and prof[y] > 3:
+            y += 1
         yb = y
-        while yb < H and prof[yb] > 3:
-            yb += 1
-        ya, y = y, yb + 1
-        if not 16 <= yb - ya <= 70 or green[ya:yb].sum() > white[ya:yb].sum():  # noise / section header
+        if not 16 * k <= yb - ya <= 40 * k:
             continue
-        a, bb = max(0, ya - 8), min(H, yb + 8)
-        if green[a:bb, split - 60:].sum() > 50:  # upgrade in progress
-            continue
-        pw, pr = white[a:bb, split - 60:], red[a:bb, split - 60:]
+        a, bb = max(0, ya - 4), min(H, yb + 4)
+        pw, pr = white[a:bb, pc0:pc1], red[a:bb, pc0:pc1]
         is_red = pr.sum() > pw.sum()
-        price = read_digit_blobs(pr if is_red else pw)
-        nm = (white | red)[ya:yb, :split].astype(np.uint8) * 255
-        k = 48 / nm.shape[0]
-        nm = cv2.resize(nm, None, fx=k, fy=k, interpolation=cv2.INTER_LINEAR)
+        price = read_digit_blobs(pr if is_red else pw)  # a timer ('4d', '7h 29m') isn't a number: None
+        if not price or price < 100:
+            continue
+        na, nb = max(0, ya - int(52 * k)), max(0, ya - int(6 * k))  # the name line sits just above the price
+        if nb - na < 20 * k:
+            continue  # name cut off at the top edge
+        if keep and not keep(price):
+            out.append((None, price, not is_red, (x0 + int(200 * k), py0 + (na + nb) // 2)))
+            continue
+        nm = (white | green)[na:nb, nx0:nx1].astype(np.uint8) * 255
+        s = 48 / nm.shape[0]
+        nm = cv2.resize(nm, None, fx=s, fy=s, interpolation=cv2.INTER_LINEAR)
         try:
             name = pytesseract.image_to_string(cv2.copyMakeBorder(255 - nm, 30, 30, 30, 30, cv2.BORDER_CONSTANT,
                                                                   value=255), config="--psm 7", timeout=5).strip()
         except Exception:
             name = ""
-        if price and price >= 1000 and name and ya > 6:  # ya>6: skip the half-cut row at the top edge
-            out.append((name, price, not is_red, (x0 + W // 4, py0 + (ya + yb) // 2)))
+        name = re.sub(r"^[^A-Za-z0-9]+|^[A-Za-z]{1,2}\s+(?=[A-Z])", "", name)  # pet-row icons read as 'fl '
+        if green[na:nb, nx0:nx1].sum() > white[na:nb, nx0:nx1].sum():
+            name = "New " + name
+        if name:
+            out.append((name, price, not is_red, (x0 + int(200 * k), py0 + (na + nb) // 2)))
     return out
+
+
+def card_deployed(frame, x):
+    """A hero / siege machine / Clan Castle card whose unit is on the field: its health bar sits just above the
+    card - bright green, as wide as the health left. Measured: 0.5-1.0 of the width on the field (a
+    hurt Grand Warden 0.53), exactly 0 before it's placed (grass behind the bar never reaches this strip)."""
+    H, W = frame.shape[:2]
+    k = W / 1920
+    band = cv2.cvtColor(frame[int(H * 0.785):int(H * 0.82), max(0, x - int(45 * k)):x + int(45 * k)],
+                        cv2.COLOR_BGR2HSV)
+    m = (band[:, :, 0] >= 40) & (band[:, :, 0] <= 80) & (band[:, :, 1] > 150) & (band[:, :, 2] > 170)
+    return m.size > 0 and float(m.mean(axis=1).max()) >= 0.15
+
+
+# drop lines saved as a clicked path, and the start / end keys older versions (and the Setup points list) use
+LINE_KEYS = {"deploy_line": ("deploy_point", "deploy_line_end"), "deploy_line_2": ("deploy_point_2", "deploy_line_end_2"),
+             "spell_line": ("spell_point", "spell_line_end")}
+
+
+def fixed_path(fp, line):
+    """A saved drop line as its points: the clicked path, else its old start -> end (or one spot); [] if not set."""
+    if fp.get(line):
+        return [list(q) for q in fp[line]]
+    a, b = (fp.get(k) for k in LINE_KEYS[line])
+    return [list(a), list(b or a)] if a else []
+
+
+def path_point(path, f):
+    """The point a fraction f (0..1) of the way along a drop line through any number of points (by length)."""
+    if len(path) == 1:
+        return int(path[0][0]), int(path[0][1])
+    segs = [((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5 for a, b in zip(path, path[1:])]
+    d = max(0.0, min(1.0, f)) * sum(segs)
+    for i, n in enumerate(segs):
+        if d <= n or i == len(segs) - 1:
+            a, b = path[i], path[i + 1]
+            t = min(1.0, d / n) if n else 0.0
+            return int(a[0] + (b[0] - a[0]) * t), int(a[1] + (b[1] - a[1]) * t)
+        d -= n
 
 
 def icon_empty(frame, x, y, half=14):
@@ -1402,6 +1681,40 @@ class Abort(Exception):
     pass
 
 
+def wall_dialog_price(text, cur):
+    """The price in an 'Upgrade Walls' dialog's text, or None unless it's walls, paid in `cur` and never gems."""
+    if "wall" not in text or cur not in text or "gem" in text:
+        return None
+    return max((int(x) for x in re.findall(r"\d{4,}", text.replace(" ", "").replace(",", ""))), default=None)
+
+
+def pick_upgrade(kind, seen, plan, levels, other, wall_only, skip_town_hall):
+    """The row of a builder / lab list to upgrade: ((name, price), plan place or 10**6, key-building place or 99),
+    or None. plan: {(name, price): place}; other: saving up - only take things paid in this resource."""
+    best = None
+    for nm, price, ok in seen:
+        skip = (is_wall(nm) and not wall_only) or (  # walls: the dedicated path; TH: optional no-rush
+            skip_town_hall and re.search(r"t[o0]wn\s*ha", nm.lower()))
+        if skip or not ok or levels.get((nm, price)) == 0 or nm.lower().startswith("new "):
+            continue  # 'New ...' rows build a new one: that's placing it from the shop, not an upgrade
+        if kind.endswith("builder") and not (wall_only and is_wall(nm)) \
+                and wiki_key(nm, "builder" if kind.startswith("bb_") else "home") is None \
+                and norm_name(nm) not in NO_WIKI:
+            continue  # event Crafting Station defenses (Hot Candle, Cake-A-Pult...): a 3-way stat window
+        if plan and other is not None:  # saving up: only things paid in the other resource
+            k = wiki_key(nm, "builder")
+            if not k or wiki_data()[k]["levels"][0]["res"] == other:
+                continue
+        elif plan and plan.get((nm, price)) != min(plan.values()):
+            continue
+        bb = next((i for i, r in enumerate(BB_DEFAULT_ROWS) if name_match(nm, r["name"])), 99) \
+            if kind == "bb_builder" else 99
+        rank = (plan.get((nm, price), 10 ** 6), bb, -price)  # 1) your plan 2) key BB buildings 3) priciest
+        if not best or rank < best[1]:
+            best = ((nm, price), rank)
+    return best and (best[0], best[1][0], best[1][1])
+
+
 class Bot:
     def __init__(self, cfg, adb, emit, mode="farm"):
         # "farm", "loot" (attack only), "walls", "bb_loot" / "bb_farm" (Builder Base only, without / with upgrades)
@@ -1412,13 +1725,19 @@ class Bot:
         self.hits = {}
         self._last_shot = self._last_preview = 0.0
         self._bank_backoff = {}
+        self._rescan_tried = {}  # (account, village) -> when a planner rescan was last attempted
         self._upgrade_backoff = {}
         self._scan_retry = {}  # kind -> retry time after an unreadable export and builder-list fallback
         self._busy_until = {}  # kind -> time: 'only the goblin is free' counts as busy for account rotation
         self._bb_next = {}     # account -> time of its next Builder Base visit
         self._acc_idx = -1
         self.loot = {}        # account -> [gold, elixir, dark, attacks] farmed this session
-        self._names = list(dict.fromkeys((cfg.get("account_tags") or {}).values()))  # misreads snap to these
+        # misreads snap to these: tagged accounts, accounts with saved scans, the Supercell ID list's names
+        self._names = list(dict.fromkeys([*(cfg.get("account_tags") or {}).values(),
+                                          *(k.split(" (")[0] for k in (cfg.get("scans") or {})),
+                                          *(a["sc"] for a in cfg.get("sc_accounts") or [] if a.get("sc")),
+                                          *(a["game"] for a in cfg.get("sc_accounts") or []
+                                            if len(re.sub(r"\W", "", a.get("game") or "")) >= 3)]))
         self._saving_home = None  # account farming for its next home plan target: no Builder Base trips meanwhile
         self._bb_saving = None  # resource the Builder Base plan is saving up (the Star Lab leaves it alone)
         self._view = None  # background zoom + pan for the base being scouted
@@ -1466,6 +1785,8 @@ class Bot:
         if hit and name in ("attack_button", "attack_button_treasure_hunt", "bb_attack_button") \
                 and not self.v.undimmed(frame, name, hit):
             return None  # a popup/panel is darkening the village: not really on the home screen
+        if hit and name == "attack_button" and self.v.find(frame, "bb_attack_button", 0.8):
+            return None  # both villages' buttons say 'Battle': the Builder Base's has crossed axes
         return hit
 
     def find_home_attack(self, frame):
@@ -1478,8 +1799,22 @@ class Bot:
         return None
 
     def tap(self, xy, delay=None):
+        if isinstance(xy[0], str):  # top_bar()'s list: open the upgrade panel on that kind's tab, or close it
+            return self.toggle_list(xy[1], 1.0 if delay is None else delay)
         self.adb.tap(*xy)
         self.sleep(self.cfg["tap_delay"] if delay is None else delay)
+
+    def toggle_list(self, kind, delay):
+        f = self.shot()
+        k = f.shape[1] / 1920
+        if panel_box(f):
+            self.adb.tap(int(1885 * k), int(33 * k))  # its red X
+        else:
+            self.adb.tap(int(1794 * k), int(960 * k))  # Build
+            self.sleep(1.2)
+            x, y = LIST_TABS[kind]
+            self.adb.tap(int(x * k), int(y * k))
+        self.sleep(delay)
 
     def wait_for(self, name, timeout, poll=0.8):
         end = time.time() + timeout
@@ -1490,8 +1825,13 @@ class Bot:
             self.sleep(poll)
 
     def detect(self, frame):
+        self.v.prefetch(frame, DETECT_NAMES)
         # Connection Lost sits on top of everything (and its dark overlay can
         # trip other templates), so check it before the Okay/Cancel guard.
+        hit = self.find(frame, "other_device_text")  # (first: it's titled 'Connection lost' too)
+        if hit:
+            self.hits["other_device_text"] = hit
+            return "OTHER_DEVICE"
         for name in ("connection_lost_dialog", "connection_lost_try_again_button"):
             hit = self.find(frame, name)
             if hit:
@@ -1517,6 +1857,8 @@ class Bot:
     # --- main loop ---
     def run(self):
         self.log("Farming started.", "ok")
+        if self.mode == "loot_rotate" or (self.mode == "farm" and self.cfg["rotate_accounts"]):
+            self.list_req = True  # read the Supercell ID list first: accounts added since the last read
         self.emit("stats", dict(self.stats))
         prev, unknown_since, backs, adb_fails, online = "START", None, 0, 0, None
         awake = lambda on: os.name == "nt" and ctypes.windll.kernel32.SetThreadExecutionState(
@@ -1525,6 +1867,9 @@ class Bot:
         try:
             while True:
                 try:
+                    if getattr(self, "relaunch_req", False):  # asked from the phone
+                        self.relaunch_req = False
+                        self.recover_game("restart requested from the phone")
                     frame = self.shot()
                     if online is not True:
                         online = True
@@ -1556,6 +1901,24 @@ class Bot:
                             unknown_since = None
                         elif self.bb_bonus(self._last_name or "?"):  # the Star Bonus popup (home or Builder
                             unknown_since = None                     # Base) - known, so no need to ask Groq
+                        elif self.hero_journey(frame):
+                            unknown_since = None
+                        elif self.tutorial(frame):  # the redesign's one-off tutorials
+                            unknown_since = None
+                        elif self.event_chest(frame):  # chest event: open it, take the reward
+                            unknown_since = None
+                        elif self.loading_screen(frame):  # Supercell logo / loading art / clouds / a live replay
+                            self.sleep(1.0)                # of an attack on us: only waiting helps (watchdog still on)
+                        elif self.v.find(frame, "replay_return_home", 0.9):  # that replay ended (opening the game
+                            self.log("Leaving the replay of an attack on this village.")  # mid-attack shows it)
+                            self.tap(self.v.find(frame, "replay_return_home", 0.9), 2.0)
+                            unknown_since = None
+                        elif self.close_popup(frame):  # a window's red X: always just closes it
+                            unknown_since = None
+                        elif self.v.find(frame, "goblin_gem_prompt", 0.85):  # 'Hey Chief!': pay gems for the
+                            self.log("Declining the goblin builder's gem offer (Back).")  # goblin builder - never
+                            self.adb.back()
+                            self.sleep(1.0)
                         elif self.find(frame, "wall_okay_button"):
                             # Back is the safe dismissal (it can never confirm a purchase), but if it isn't
                             # clearing the dialog - or the template is matching something that isn't a dialog -
@@ -1571,7 +1934,12 @@ class Bot:
                                 self.log("Closing an Okay/Cancel dialog with Back (never confirms).")
                                 self.adb.back()
                                 self.sleep(1.0)
-                        elif (self.groq_on("groq_supervisor") and stuck >= 2.5 and time.time() - self._last_groq >= 5
+                        elif stuck >= 3 and backs == 0:  # most popups close with Back: try that before asking Groq
+                            self.log("Unrecognised screen - pressing Back once.")
+                            self.adb.back()
+                            backs += 1
+                            self.sleep(1.0)
+                        elif (self.groq_on("groq_supervisor") and stuck >= 6 and time.time() - self._last_groq >= 5
                               and (state := self.groq_rescue(frame))):
                             unknown_since = None
                             getattr(self, "on_" + state.lower())(frame, prev)
@@ -1617,16 +1985,20 @@ class Bot:
     def account_name(self, frame):
         """Player name at the top-left of the home screen (e.g. 'GeoCol3'), snapped to names already seen."""
         k = frame.shape[1] / 1920
-        c = frame[int(8 * k):int(52 * k), int(140 * k):int(520 * k)]
+        c = frame[int(78 * k):int(124 * k), int(180 * k):int(600 * k)]  # next to the Town Hall picture
         hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
         raw = ((hsv[:, :, 2] > 170) & (hsv[:, :, 1] < 60)).astype(np.uint8)
         n, lab, st, _ = cv2.connectedComponentsWithStats(raw, 8)
         # letters: 8-24px tall, not touching the crop edge, sitting on one baseline. Decorations behind the name
         # (cakes, statues, snow) are taller / elsewhere - picking by 'tallest shape' dropped the lower-case letters.
-        cand = [i for i in range(1, n) if 8 * k <= st[i, 3] <= 24 * k and st[i, 2] <= 30 * k
+        cand = [i for i in range(1, n) if 10 * k <= st[i, 3] <= 40 * k and st[i, 2] <= 40 * k
                 and st[i, 1] > 0 and st[i, 1] + st[i, 3] < c.shape[0]]
         base = np.median([st[i, 1] + st[i, 3] for i in cand]) if cand else 0
-        keep = [i for i in cand if abs(st[i, 1] + st[i, 3] - base) <= 3 * k]
+        on_line = [i for i in cand if abs(st[i, 1] + st[i, 3] - base) <= 3 * k]
+        top = min((st[i, 1] for i in on_line), default=0)
+        # + letters with a tail below the line (p, g, y, q, j): they start inside the line, end a little lower
+        keep = [i for i in cand if i in on_line or (top - 3 * k <= st[i, 1] <= base - 4 * k
+                                                    and 0 < st[i, 1] + st[i, 3] - base <= 12 * k)]
         if keep:  # one word: drop shapes far to the right of the name (a gap wider than two letters)
             keep.sort(key=lambda i: st[i, 0])
             word = [keep[0]]
@@ -1642,7 +2014,22 @@ class Bot:
         except Exception:
             words = []
         name = words[0] if words else ""
+        # the trailing number tells GeoCol / GeoCol2 / GeoCol3 apart, and Tesseract misses it in the new font: read
+        # it with the game's own digit shapes instead (exact), and count the letters before it as a cross-check
+        glyphs, tail = digit_glyphs(), ""
+        for i in reversed(keep if glyphs is not None else []):
+            x, y, w, h = st[i, :4]
+            g = cv2.resize((lab[y:y + h, x:x + w] == i).astype(np.float32), (20, 28), interpolation=cv2.INTER_AREA)
+            dist = [float(np.abs(g - glyphs[d]).mean()) for d in range(10)]
+            if min(dist) > 0.12 or h < 0.85 * max(st[j, 3] for j in keep):  # letters / lower-case: stop
+                break
+            tail = str(dist.index(min(dist))) + tail
+        letters = len(keep) - len(tail)
+        same = [n for n in self._names if re.sub(r"\D", "", n) == tail and abs(len(re.sub(r"\d", "", n)) - letters) <= 1]
         digits = re.sub(r"\D", "", name)  # GeoCol2 vs GeoCol3 are different accounts: never snap across digits
+        if len(same) == 1 and keep and difflib.SequenceMatcher(None, re.sub(r"\d", "", name.lower()),
+                                                               re.sub(r"\d", "", same[0].lower())).ratio() >= 0.5:
+            name, digits = same[0], tail  # one known account fits the shapes AND the letters roughly agree
         near = difflib.get_close_matches(name, [n for n in self._names if re.sub(r"\D", "", n) == digits], 1, 0.7)
         if near:
             self._last_name = near[0]
@@ -1665,19 +2052,136 @@ class Bot:
         pre, self._pre = self._pre, None
         if pre and pre[0] == name and None not in now[:2] and None not in pre[1][:2]:
             gain = [max(0, (n or 0) - (p or 0)) if n is not None and p is not None else 0 for n, p in zip(now, pre[1])]
+            self.note_full(name, gain, now)
+            self.record_attack(name, gain)
             if any(gain) and max(gain) <= 20_000_000:  # sanity: no single attack brings more
                 row = self.loot.setdefault(name, [0, 0, 0, 0])
                 for i, g in enumerate(gain):
                     row[i] += g
                 row[3] += 1
                 self.emit("loot", {a: list(r) for a, r in self.loot.items()})
+                self.add_lifetime(gold=gain[0], elixir=gain[1], dark=gain[2], attacks=1)
                 self.log(f"{name}: +{gain[0]:,} gold, +{gain[1]:,} elixir, +{gain[2]:,} dark")
         self._cur = (name, now)
         return storage
 
+    def record_attack(self, name, gain):
+        """One line in attack_log.jsonl per home attack - what Smart farming learns from."""
+        bt, self._battle = getattr(self, "_battle", None), None
+        if not bt or not bt["curve"] or None in bt["offered"]:
+            return
+        rec = dict(bt, account=name, gain=gain, home=round(time.time(), 1))
+        try:
+            with open(ATTACK_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        except OSError as e:
+            return log_file.warning(f"attack log: {e}")
+        self._model = None  # the next look includes this attack
+        m = self.model()
+        if m and self.cfg["smart_farm"]:
+            self.emit("smart", smart_text(m))
+
+    def model(self):
+        """farm_model() of this account's attacks (all accounts' while it has under 5 of its own), cached."""
+        if getattr(self, "_model", None) is None:
+            recs = load_attacks()[-400:]
+            mine = [r for r in recs if r.get("account") == (self._last_name or "?")]
+            self._model = farm_model(mine if len(mine) >= 5 else recs) or False
+        return self._model or None
+
+    def add_lifetime(self, **gain):
+        """Loot farmed, ever (kept in config.json): the dashboard's Lifetime loot card."""
+        lt = self.cfg.setdefault("lifetime_loot", {"since": time.strftime("%d %b %Y")})
+        for k, v in gain.items():
+            lt[k] = lt.get(k, 0) + max(0, int(v or 0))
+        save_config(self.cfg)
+        self.emit("lifetime", dict(lt))
+
+    def note_full(self, name, gain, now):
+        """After an attack: a storage that barely rose (under 5% of the loot the base had) is full. Only real attacks
+        count (troops got in - not a search given up, nor 0% damage), each storage must stay unchanged after 2
+        such attacks (an early read while the loot still counts up proves nothing) and stays full until it rises
+        again, so a base short of gold can still prove elixir. Full = gold, elixir AND dark elixir (dark only
+        when it can be read)."""
+        offered, self._offered = getattr(self, "_offered", None), None
+        dmg, self._dmg = getattr(self, "_dmg", None), None
+        if offered is None or (dmg is not None and dmg < 10):
+            return  # no attack since the last look, or the troops never got in: no loot either way
+        seen = self.__dict__.setdefault("_full_n", {}).setdefault(name, [0, 0, 0])
+        for i, (g, offer) in enumerate(zip(gain, (*offered, None))):
+            if i == 2 and now[2] is None:
+                continue
+            if g > (200 if i == 2 else max(1000, (offer or 0) // 20)):  # rose by 5%+ of what the base had
+                seen[i] = 0
+            elif offer is None or offer >= 50_000:  # (a base with almost none of it proves nothing)
+                seen[i] += 1
+        same = [seen[0] >= 2, seen[1] >= 2, seen[2] >= 2 or now[2] is None]
+        full = self.__dict__.setdefault("_full", {})
+        full[name] = all(same)
+        if full[name]:
+            self.log(f"{name}: gold, elixir and dark elixir barely rose after 2 attacks - storages are full.",
+                     "ok")
+        elif self.__dict__.setdefault("_part", {}).get(name) != same:
+            self._part[name] = same  # (said once per change - not after every attack)
+            if any(same):
+                self.log(f"{name}: {', '.join(c for c, s in zip(('gold', 'elixir', 'dark elixir'), same) if s)} "
+                         "full - farming on until all three are.")
+
+    def storages_full(self, name):
+        return self.__dict__.get("_full", {}).get(name, False)
+
     def attack_now(self):
+        self._search = {"t0": time.time(), "bases": []}  # every base looked at from here to the attack
         self._pre = self._cur  # storage right before this attack
         self.tap(self.hits.get("attack_button") or self.hits.get("attack_button_treasure_hunt"))
+
+    def open_settings(self, delay=2.0):
+        """Settings now lives in the profile window: the player card (top-left) -> its Settings tab."""
+        for _ in range(3):  # popups (Hero Journey, chests) can sit over the village and eat the tap
+            f = self.shot()
+            if self.at_village(f) or not (self.hero_journey(f) or self.event_chest(f) or self.close_popup(f)):
+                break
+        k = self.shot().shape[1] / 1920
+        self.tap((int(90 * k), int(120 * k)), 1.8)
+        self.tutorial(self.shot())  # first time: 'Settings has moved to the Profile Menu'
+        self.tap((int(1518 * k), int(90 * k)), delay)
+        if not self.find(self.shot(), "switch_account_button"):  # the profile window was slow: its tab once more
+            self.tap((int(1518 * k), int(90 * k)), delay)
+
+    def open_account_list(self):
+        """Profile -> Settings -> the blue switch-account button -> the Supercell ID list. Up to 3 tries from the
+        village: just after an account has loaded, a late popup or a slow window can eat a tap. Returns (opened,
+        the player tag read in Settings on the way); a failure leaves its screen in debug_switch.png."""
+        tag = None
+        for i in range(3):
+            if i:
+                self.back_to_village()
+                self.sleep(1.5)
+            self.open_settings()
+            sw = self.wait_for("switch_account_button", 5)
+            if not sw:
+                continue
+            tag = settings_tag(self.shot()) or tag
+            self.tap(sw, 2.5)
+            if self.wait_for("supercell_id_header", 6):
+                return True, tag
+        cv2.imwrite(os.path.join(BASE_DIR, "debug_switch.png"), self.shot())
+        return False, tag
+
+    def tutorial(self, frame):
+        """The game's one-off tutorials after the redesign (the Builder Menu, 'Settings has moved'...): the guide
+        talks, sometimes with an arrow at a button. Follow the arrow (only ever Build), else tap a blank spot -
+        never a button. True if one was showing."""
+        if not self.v.find(frame, "tutorial_guide", 0.85):
+            return False
+        k = frame.shape[1] / 1920
+        if self.v.find(frame, "tutorial_arrow_build", 0.85):
+            self.log("Game tutorial: opening the new Builder Menu as it asks.")
+            self.tap((int(1794 * k), int(960 * k)), 2.0)
+        else:
+            self.log("Game tutorial: tapping on.")
+            self.tap((int(700 * k), int(600 * k)), 1.5)
+        return True
 
     def ambiguous(self):
         """True while the top-left name is one that two accounts share ('GeoCol2' and 'GeoCol2 (GeoCol2)') and
@@ -1685,15 +2189,89 @@ class Bot:
         n = self._last_name
         return bool(n) and " (" not in n and n != getattr(self, "_tag_ok", None) and any(k.startswith(n + " (") for k in self.cfg.get("scans") or {})
 
+    def read_accounts(self):
+        """Open the Supercell ID list just to note the accounts on it (for the phone view's picker), then close it."""
+        self.back_to_village()
+        if self.open_account_list()[0]:
+            rows = self.all_accounts()
+            self.log(f"Accounts on this device: {', '.join(r['sc'] for r in rows)}.", "ok")
+        else:
+            self.log("Couldn't open the Supercell ID list (screen: debug_switch.png).", "warn")
+        self.back_to_village()
+        if not self.at_village(self.shot()):  # the Supercell ID panel can need a couple of Backs
+            for _ in range(3):
+                self.adb.back()
+                self.sleep(1.2)
+                if self.at_village(self.shot()):
+                    break
+
+    def phone_switch(self):
+        """An account picked on the phone view: switch now (we're on a village). True if one was waiting."""
+        sc, self.switch_req = getattr(self, "switch_req", None), None
+        if not sc:
+            if getattr(self, "list_req", False):
+                self.list_req = False
+                self.read_accounts()
+                return True
+            if getattr(self, "scan_req", False):
+                self.scan_req = False
+                try:
+                    self.log(f"Upgrade planner: {self.scan_now()[0]} scanned.", "ok")
+                except RuntimeError as e:
+                    self.log(f"Upgrade scan failed: {e}", "warn")
+                return True
+            return False
+        self.list_req = False  # the switch reads the list anyway
+        self.log(f"Phone: switching to {sc}.", "ok")
+        self.switch_account(target=sc)
+        return True
+
+    def hero_journey(self, frame):
+        """'Hero Journey - Challenge Progress Completed! Claim!' over the village (it covers the Build panel):
+        claim the free reward. True if it was showing."""
+        hit = self.v.find(frame, "hero_journey", 0.85)
+        if not hit:
+            return False
+        k = frame.shape[1] / 1920
+        self.log("Claiming a completed Hero Journey challenge.")
+        self.tap((hit[0] + int(78 * k), hit[1] + int(168 * k)), 2.5)
+        return True
+
     def on_home(self, frame, prev):
         self.game_relaunches = 0
         self._view = None
+        if self.hero_journey(frame):
+            return
+        if self.phone_switch():
+            return
         self.account_name(frame)
         if self.ambiguous() and self.mode != "loot" and time.time() >= getattr(self, "_amb_try", 0):
             self._amb_try = time.time() + 600  # the export's player tag says which one (then account_name knows)
             if self.scan_export():
                 return
         storage = self.track_loot(frame, self.read_storage(frame))
+        if getattr(self, "_need_wall_scan", False) and self.mode != "loot_rotate":
+            self._need_wall_scan = False
+            if self.scan_export():  # the dashboard's Walls card needs this account's walls
+                return
+        if self.mode == "loot_rotate":  # Attack & Switch: farm this account until its storages are full, then
+            name = self._last_name or "?"  # the next account; when every account is full, stop
+            if self.storages_full(name):
+                self.log(f"{name}: all storages are full - switching to the next account in the rotation.", "ok")
+                label = getattr(self, "_cur_sc", None)
+                if not label:  # started on this account: find its list entry by its in-game name
+                    hits = [x["sc"] for x in self.cfg.get("sc_accounts") or []
+                            if self.same_game_name(x.get("game") or "", re.sub(r" \(.*\)$", "", name))]
+                    label = hits[0] if len(hits) == 1 else name
+                self._full_done = getattr(self, "_full_done", set()) | {label}
+                if self._n_accounts and len(self._full_done & getattr(self, "_rot_labels", self._full_done)) \
+                        >= self._n_accounts:
+                    self.log("Every account's storages are full - nothing left to farm. Stopping.", "ok")
+                    self.stop_evt.set()
+                    raise Abort()
+                if self.switch_account(full_rotation=True):
+                    return
+            return self.attack_now()
         if self.mode == "loot":  # Loot only: no upgrades, walls or account switching - just attack
             return self.attack_now()
         if self.mode.startswith("bb_"):  # Builder Base only: never stays home
@@ -1702,17 +2280,27 @@ class Bot:
                 self.sleep(120)
             return
         if self.mode == "walls":  # Walls only: farm, and every time the next wall level is affordable, buy it
-            if self.maybe_rescan("builder", hours=1):  # keeps the dashboard's wall count current
+            price = self.wall_price()
+            if price is None and self.maybe_rescan("builder", hours=1):  # no wall data for this account yet
                 return
             price = self.wall_price()
             if price == 0:
                 self.log("Every wall is max for this Town Hall - nothing left to buy. Stopping.", "ok")
                 self.stop_evt.set()
                 raise Abort()
-            if self.spend_bank(storage, price):
+            # every trip into the builder list costs ~30 s however many walls it buys: farm until N are
+            # affordable, then buy them in one go - but at once in a storage that looks full (loot would go to waste)
+            full = self.__dict__.get("_full_n", {}).get(self._last_name or "?", [0, 0, 0])
+            batch = max(1, int(self.cfg["walls_batch"]))
+            if self.spend_bank(storage, price and {c: price * (1 if full[i] else batch)
+                                                   for i, c in enumerate(("gold", "elixir"))}):
                 return
+            if getattr(self, "_no_wall_rows", False):  # the builder list has no Wall row left
+                self.log("Every wall on this account is max - nothing left to buy. Stopping.", "ok")
+                self.stop_evt.set()
+                raise Abort()
             return self.attack_now()
-        for kind in ("builder", "lab"):
+        for kind in ("builder", "lab", "pets"):
             if self.cfg[f"{kind}_upgrades_enabled"] and time.time() >= self._upgrade_backoff.get(kind, 0):
                 sv = self._saving_home if kind == "builder" else None
                 have = {"gold": storage.get("gold"), "elixir": storage.get("elixir"), "dark": self._cur[1][2]}
@@ -1739,23 +2327,68 @@ class Bot:
     def on_menu(self, frame, prev):
         if self.mode.startswith("bb_"):  # Builder Base only: never start a home-village attack - back out
             return self.back_to_village()
-        self.tap(self.hits["find_match_button"], self.cfg["matchmaking_settle_delay"])
+        self.mark_ranked(False)
+        title = self.find(frame, "ranked_title") if self.cfg["ranked_battles"] else None
+        normal = self.hits["find_match_button"]
+        if title:
+            if normal[0] > title[0] - 300 * frame.shape[1] / 1920:  # matched the ranked one, not the normal one
+                self.log("The normal Find a Match button isn't visible - closing the attack menu.", "warn")
+                return self.back_to_village()
+            r = ranked_battle(frame, title)
+            self._ranked_misread = 0 if r else getattr(self, "_ranked_misread", 0) + 1
+            if not r and self._ranked_misread <= 2:
+                log_file.info("ranked counter not readable - opening the attack menu again")
+                return self.back_to_village()
+            if not r:
+                self.log("Ranked Battle: couldn't read how many attacks are done - normal battle.", "warn")
+            elif r[0][0] < r[0][1] and time.time() >= getattr(self, "_ranked_pause", 0):
+                self._ranked_tries = getattr(self, "_ranked_tries", 0) + 1
+                if self._ranked_tries <= 3:
+                    self.log(f"Ranked Battle {r[0][0]}/{r[0][1]} - finding a ranked match.", "ok")
+                    self.mark_ranked(True)
+                    return self.tap(r[1], self.cfg["matchmaking_settle_delay"])
+                self._ranked_tries, self._ranked_pause = 0, time.time() + 3600
+                self.log("Ranked Battle didn't start 3 times in a row - normal battles for the next hour.", "warn")
+        self.tap(normal, self.cfg["matchmaking_settle_delay"])
+
+    def mark_ranked(self, on):
+        """Is the attack being started a ranked one? Also on disk, so a restart mid-battle still knows."""
+        self._ranked = on
+        try:
+            if on:
+                open(RANKED_MARK, "w").close()
+            elif os.path.exists(RANKED_MARK):
+                os.remove(RANKED_MARK)
+        except OSError as e:
+            log_file.info(f"ranked mark: {e}")
 
     def on_army(self, frame, prev):
         if self.mode.startswith("bb_"):
             return self.back_to_village()
         self.tap(self.hits["confirm_attack_button"], self.cfg["matchmaking_settle_delay"])
 
+    def on_ranked_confirm(self, frame, prev):
+        """'Proceeding will use one of your remaining attacks': its Attack!, only for a ranked search we started."""
+        self._ranked_confirms = getattr(self, "_ranked_confirms", 0) + 1 if prev == "RANKED_CONFIRM" else 1
+        if not getattr(self, "_ranked", False) or self.mode.startswith("bb_") or self._ranked_confirms > 3:
+            self.log("Closing the Ranked Battle confirmation with Back.", "warn")
+            self.mark_ranked(False)
+            return self.back_to_village()
+        k, (x, y) = frame.shape[1] / 1920, self.hits["ranked_confirm"]
+        self.log("Ranked Battle: confirming the attack.", "ok")
+        self.tap((int(x + 186 * k), int(y + 222 * k)), self.cfg["matchmaking_settle_delay"])
+
     def on_bbend(self, frame, prev):
         self.tap(self.hits["bb_return_home"], 3.0)
 
     def on_bbhome(self, frame, prev):
         """On the Builder Base outside a visit (a restart, a crash, a stray boat tap): collect and sail home."""
+        if self.phone_switch():
+            return
         if self.mode.startswith("bb_"):
             return self.bb_only()
         self.bb_bonus(self._last_name or "?")
-        self.bb_collect()
-        if not self.take_boat("home"):
+        if not self.take_boat("home"):  # collects (cart too) first
             self.log("On the Builder Base and couldn't take the boat home - relaunching the game.", "warn")
             self.recover_game("stuck on the Builder Base")
 
@@ -1792,18 +2425,57 @@ class Bot:
             self.sleep(1.0)
 
     def on_battle(self, frame, prev):
-        left = [c for c in troop_bar(frame) if c[2] in ("troop", "spell") and c[3]]
+        # A fresh base shows 'End Battle' a moment before 'Next' appears: give it a few seconds to be scouting -
+        # also with only heroes on the bar (troops/spells still training), which used to pass for a running battle
+        nxt = self.wait_for("next_button", 3, poll=0.5)
+        if nxt:
+            self.hits["next_button"] = nxt
+            return self.on_scout(self.shot(), "BATTLE")
+        bar = []
+        for _ in range(10):  # not `frame`: Surrender already shows through the clouds, before the troop bar does
+            frame = self.shot()
+            bar = [] if self.loading_screen(frame) else troop_bar(frame)
+            if bar:
+                break
+            self.sleep(1.0)
+        if not getattr(self, "_ranked", False) and os.path.exists(RANKED_MARK):
+            self._ranked = time.time() - os.path.getmtime(RANKED_MARK) < 360  # search + scouting + battle at most
+        if getattr(self, "_ranked", False) and getattr(self, "_ranked_tries", 0):  # never a Next there: just entered
+            return self.attack(None, None)
+        left = [c for c in bar if c[3] and (c[2] == "troop" or c[2] == "spell" and self.cfg["deploy_spells"])]
         if left:
-            # A fresh base shows 'End Battle' a moment before 'Next' appears: give it a few seconds to be scouting.
-            nxt = self.wait_for("next_button", 3, poll=0.5)
-            if nxt:
-                self.hits["next_button"] = nxt
-                return self.on_scout(self.shot(), "BATTLE")
             # the scouting timer ran out before we deployed: the battle started with our army unused
             self.log(f"Battle running with {len(left)} unused troop/spell cards - deploying now.", "warn")
             return self.attack(None, None)
         self.log("Found a battle in progress - watching damage.")
         self.finish_battle()
+
+    def prep_view(self):
+        """Zoom fully out (two pinches reach the limit from any zoom), lift every finger, drag the camera into the
+        deploy corner."""
+        zoom_out(self.adb, times=2)
+        touch_release(self.adb)
+        pan_view(self.adb, self.cfg["deploy_pan"])
+
+    def check_view(self):
+        """Right before deploying: is the camera zoomed fully out AND in the corner? One more pinch + pan tells - then
+        nothing moves. If the view moved, the game had ignored the zoom or reset the camera (a base still loading):
+        again until it no longer moves. A pan alone can't tell: a zoomed-in corner doesn't move either, and the
+        saved drop lines then land on the trees."""
+        part = lambda f: cv2.cvtColor(f[150:800:4, 300:1600:4], cv2.COLOR_BGR2GRAY).astype(np.int16)
+        for i in range(3):
+            touch_release(self.adb)
+            before = self.adb.screenshot()
+            zoom_out(self.adb, times=1)
+            touch_release(self.adb)
+            pan_view(self.adb, self.cfg["deploy_pan"])
+            time.sleep(0.5)
+            after = self.adb.screenshot()
+            if before.shape != after.shape or float(np.abs(part(before) - part(after)).mean()) <= 6:
+                return  # nothing moved: in the corner
+            log_file.info("view check: the camera wasn't zoomed out in the deploy corner - checking again")
+            if i == 0:
+                self.log("The camera had moved off the drop corner - setting it again before deploying.", "warn")
 
     def start_view(self):
         """Zoom fully out + pan to the drop corner in the background while the loot is read, so the deploy can
@@ -1811,27 +2483,11 @@ class Bot:
         if self._view is None and self.cfg.get("deploy_pan", "off") in PAN_DIRS:
             def work():
                 try:
-                    zoom_out(self.adb, times=2)  # two pinches reach the limit from any zoom (measured)
-                    pan_view(self.adb, self.cfg["deploy_pan"])
+                    self.prep_view()
                 except Exception as e:
                     log_file.info(f"view prep: {e}")
             self._view = threading.Thread(target=work, daemon=True)
             self._view.start()
-
-    def wait_for_battle_start(self, timeout=45):
-        """A good base is still only a scouting screen until its countdown ends; dropping troops early is ignored.
-        Wait for Next to disappear across several frames before allowing the deployment routine to tap the army."""
-        end, absent = time.time() + timeout, 0
-        while time.time() < end:
-            frame = self.shot()
-            if self.find(frame, "surrender_button") and not self.find(frame, "next_button"):
-                absent += 1
-                if absent >= 3:
-                    return True
-            else:
-                absent = 0
-            self.sleep(0.35)
-        return False
 
     def attack_from_scout(self, gold, elixir):
         wait = max(0, float(self.cfg.get("battle_countdown_wait", 1.0)))
@@ -1845,7 +2501,7 @@ class Bot:
             hit = self.find(frame, "surrender_button")
             return self.tap(hit, 3.0) if hit else self.back_to_village()
         self.start_view()
-        if c["loot_force_attack"]:
+        if c["loot_force_attack"] or getattr(self, "_ranked", False):  # ranked: loot doesn't matter
             return self.attack_from_scout(None, None)
         if prev != "SCOUT":  # loot numbers count up as the base loads
             self.sleep(c["loot_settle_delay"])
@@ -1857,6 +2513,8 @@ class Bot:
             self.sleep(0.8)
             gold, elixir = self.read_loot(self.shot())
         self.emit("base", (gold, elixir))
+        if gold is not None and elixir is not None and getattr(self, "_search", None):
+            self._search["bases"].append([gold, elixir])
         if gold is None or elixir is None:
             self._unreadable += 1
             if self._unreadable >= 5:
@@ -1867,10 +2525,18 @@ class Bot:
             self.log(f"Loot unreadable (gold={gold}, elixir={elixir}) - next base.", "warn")
         else:
             self._unreadable = 0
-            g_ok, e_ok = gold >= c["loot_gold_threshold"], elixir >= c["loot_elixir_threshold"]
-            if (g_ok and e_ok) if c["loot_require_both"] else (g_ok or e_ok):
-                return self.attack_from_scout(gold, elixir)
-            self.log(f"Skip: gold {gold:,} / elixir {elixir:,}")
+            m = self.model() if c["smart_farm"] else None
+            if m:  # Smart farming: worth it if attacking beats the average loot / second (searching included)
+                need = smart_min(m)
+                if gold + elixir >= need:
+                    return self.attack_from_scout(gold, elixir)
+                self.log(f"Skip: gold {gold:,} / elixir {elixir:,} (smart: worth attacking from "
+                         f"{need / 1e6:.2f}M gold + elixir)")
+            else:
+                g_ok, e_ok = gold >= c["loot_gold_threshold"], elixir >= c["loot_elixir_threshold"]
+                if (g_ok and e_ok) if c["loot_require_both"] else (g_ok or e_ok):
+                    return self.attack_from_scout(gold, elixir)
+                self.log(f"Skip: gold {gold:,} / elixir {elixir:,}")
         hit = self.find(self.shot(), "next_button") or self.hits.get("next_button")
         if hit:
             self.bump("skipped")
@@ -1911,6 +2577,22 @@ class Bot:
 
         self.log("TRY AGAIN failed 3 times - relaunching the game.", "err")
         self.recover_game("Connection Lost would not clear after 3 retries")
+
+    def on_other_device(self, frame, prev):
+        """'Another device is connecting to this Village': someone is playing there and RELOAD kicks them off, so
+        wait OTHER_DEVICE_WAIT first. Over at once if the dialog goes away or a restart is asked from the phone."""
+        hit, end = self.find(frame, "other_device_text"), time.time() + OTHER_DEVICE_WAIT
+        self.log(f"The village is open on another device - reloading in {OTHER_DEVICE_WAIT // 60} min.", "warn")
+        self.emit("state", "Open on another device")
+        while hit and time.time() < end:
+            if getattr(self, "relaunch_req", False):
+                return
+            self.sleep(5.0)
+            hit = self.find(self.shot(), "other_device_text")
+        if hit:
+            self.log("Reloading the game.")
+            self.tap((hit[0] - 196, hit[1] + 102), 2.0)  # RELOAD, under the start of the text
+        self._launched_at = time.time()  # loading screens next: don't count them as stuck
 
     def on_inactivity(self, frame, prev):
         """Inactivity ("Anyone there?") dialog: click RELOAD GAME up to 3 times
@@ -1985,6 +2667,15 @@ class Bot:
         if xy and not (0 <= xy[0] < frame.shape[1] and 0 <= xy[1] < frame.shape[0]):
             xy = None
         self.log(f"Groq: {screen} -> {action} {target!r} ({reason})")
+        try:  # keep the screens Groq had to explain (the last 60): each one is a case to teach the bot
+            d = os.path.join(BASE_DIR, "groq_screens")
+            os.makedirs(d, exist_ok=True)
+            tag = re.sub(r"[^a-z0-9]+", "-", f"{screen} {action} {target}".lower())[:50]
+            cv2.imwrite(os.path.join(d, time.strftime("%m%d_%H%M%S_") + tag + ".jpg"), frame)
+            for old in sorted(os.listdir(d))[:-60]:
+                os.remove(os.path.join(d, old))
+        except Exception:
+            pass
         state = GROQ_SCREENS.get(screen)
         if state and xy:
             name = next(n for n, st in STATES if st == state)
@@ -1997,8 +2688,9 @@ class Bot:
             self.emit("state", STATE_LABELS[state] + " (AI)")
             return state
         if action == "tap" and xy:
-            if any(w in (target + " " + reason).lower() for w in GROQ_BLOCKED):
-                self.log(f"Refused Groq tap on {target!r} - could spend gems. Pressing Back instead.", "warn")
+            if not groq_tap_ok(target, reason):
+                self.log(f"Refused Groq tap on {target!r} - only close buttons are safe. Pressing Back instead.",
+                         "warn")
                 self.adb.back()
             else:
                 self.tap(xy, 1.5)
@@ -2051,49 +2743,82 @@ class Bot:
 
     # --- attacking ---
     def attack(self, gold, elixir):
+        # what the base had: a storage that then barely rises is full (a ranked attack proves nothing about that)
+        self._offered = None if getattr(self, "_ranked", False) else (gold, elixir)
+        self._dmg = None  # the damage done (finish_battle): 0% = the troops never got in
+        s = getattr(self, "_search", None) or {}
+        self._battle = {"t0": s.get("t0"), "time": time.time(), "offered": [gold, elixir], "bases": s.get("bases", []),
+                        "search_s": round(time.time() - s["t0"], 1) if s.get("t0") else None, "curve": [],
+                        "how": None, "surrender": self.cfg["surrender_damage_threshold"]}
+        self._search = None
         loot = f" - gold {gold:,} / elixir {elixir:,}" if gold is not None and elixir is not None else ""
         self.log(f"Attacking{loot}", "ok")
         self.bump("attacks")
-        if self.deploy():
-            self.finish_battle()
+        self._ranked_tries = 0  # the search led to a battle
+        rec = self.start_tap_rec()
+        try:
+            if self.deploy():
+                tap_note("deploy done - battle")
+                self.finish_battle()
+        finally:
+            self.stop_tap_rec(rec)
+
+    def start_tap_rec(self):
+        d = os.path.join(BASE_DIR, "debug_taps")
+        try:
+            os.makedirs(d, exist_ok=True)
+            for old in sorted(os.listdir(d))[:-60]:  # the last 20 attacks (3 files each)
+                os.remove(os.path.join(d, old))
+            stem = os.path.join(d, time.strftime("%m%d_%H%M%S"))
+            TAP_REC.update(f=open(stem + ".txt", "w", buffering=1), t0=time.time())
+            return stem
+        except OSError as e:
+            log_file.info(f"tap recording: {e}")
+
+    def stop_tap_rec(self, stem):
+        f, TAP_REC["f"] = TAP_REC["f"], None
+        if f:
+            f.close()
+        for name, tag in (("debug_deploy.png", "before"), ("debug_deploy_after.png", "after")):  # kept with its taps
+            src = os.path.join(BASE_DIR, name)
+            if stem and os.path.exists(src) and os.path.getmtime(src) >= TAP_REC["t0"]:  # written by this attack
+                shutil.copyfile(src, f"{stem}_{tag}.png")
 
     def deploy(self):
         c = self.cfg
-        self._ability_cards = []
+        self._ability_cards, self._on_field = [], []
         if self._view:  # zoomed out + panned while scouting (normally done by now)
             self._view.join(15)
         elif c.get("deploy_pan", "off") in PAN_DIRS:  # each account/village keeps its own zoom: zoom fully out
-            zoom_out(self.adb, times=2)             # first, so the pan lands on the same view every time
-            pan_view(self.adb, c["deploy_pan"])
+            self.prep_view()                        # first, so the pan lands on the same view every time
         self._view = None
+        if c.get("deploy_pan", "off") in PAN_DIRS:
+            self.check_view()
         self.sleep(0.3)
-        a, b = self.line()
+        path = self.line()
         bar = None
         try:  # what the bot saw + where it will drop: send this file if placement looks wrong
             dbg = self.shot().copy()
             bar = troop_bar(dbg)
-            fp = c["fixed_points"]
-            cv2.line(dbg, tuple(a), tuple(b), (0, 210, 255), 6)
-            if fp.get("spell_point"):
-                cv2.line(dbg, tuple(fp["spell_point"]), tuple(fp.get("spell_line_end") or fp["spell_point"]),
-                         (255, 80, 220), 6)
+            for lp, col in ((path, (0, 210, 255)), (self.line2(), (0, 210, 255)),
+                            (fixed_path(c["fixed_points"], "spell_line"), (255, 80, 220))):
+                if lp:
+                    cv2.polylines(dbg, [np.array(lp, np.int32)], False, col, 6)
             troop_n = sum(n or 0 for _, _, kind, n in bar if kind == "troop")
-            spell_n = sum(n or 0 for _, _, kind, n in bar if kind == "spell")
-            single_n = sum(1 for _, _, kind, _ in bar if kind == "single")
+            single_n = sum(1 for _, _, kind, _ in bar if kind in ("hero", "single"))
             spell_note = "enabled" if c.get("deploy_spells") else "disabled"
             cv2.putText(dbg, f"DEPLOY PLAN: {troop_n} troops | {single_n} heroes/siege | spells {spell_note}",
                         (30, 55), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
             for x, y, kind, n in bar:
                 cv2.putText(dbg, f"{kind} {n or ''}", (x - 60, y - 90), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-            path = os.path.join(BASE_DIR, "debug_deploy.png")
-            cv2.imwrite(path, dbg)
+            cv2.imwrite(os.path.join(BASE_DIR, "debug_deploy.png"), dbg)
             self.emit("frame", cv2.resize(dbg, (960, int(960 * dbg.shape[0] / dbg.shape[1])),
                                            interpolation=cv2.INTER_AREA))
             self.log(f"Deployment preview: {troop_n} troops, {single_n} heroes/siege; spells {spell_note}.")
         except Exception as e:
             log_file.info(f"debug_deploy.png: {e}")
-        if self.auto_deploy(a, b, bar):
-            self.deployment_check_log(a, b, bar)  # ours: verify + write debug_deploy_after.png (logging only)
+        if self.auto_deploy(path, bar):
+            self.deployment_check_log(path, bar)  # ours: verify + write debug_deploy_after.png (logging only)
             return True
         # no troop bar: often the game was still / again searching (white clouds) - wait for the screen to settle
         for _ in range(8):
@@ -2105,13 +2830,14 @@ class Bot:
                 self._view = None
                 return False
             if troop_bar(f):
-                if self.auto_deploy(a, b):
+                if self.auto_deploy(path):
                     return True
                 break
         self.log("Couldn't read the troop bar - no troops deployed (see debug_deploy.png).", "err")
-        return True  # in a battle we can't use: finish_battle surrenders it
+        self._dmg = 0
+        return True  # in a battle we can't use: finish_battle surrenders it (a ranked one just runs out)
 
-    def deployment_check_log(self, a, b, bar):
+    def deployment_check_log(self, path, bar):
         """Ours: read the troop bar after placement, say how many cards visibly changed and write
         debug_deploy_after.png. Logging only - it never changes what the bot does."""
         c = self.cfg
@@ -2121,11 +2847,10 @@ class Bot:
             to_check = [cd for cd in (bar or []) if cd[2] != "spell" or c.get("deploy_spells")]
             confirmed, checked = self.deployment_check(to_check, after_bar)
             after_dbg = after.copy()
-            cv2.line(after_dbg, tuple(a), tuple(b), (0, 210, 255), 6)
-            fp = c["fixed_points"]
-            if fp.get("spell_point"):
-                cv2.line(after_dbg, tuple(fp["spell_point"]), tuple(fp.get("spell_line_end") or fp["spell_point"]),
-                         (255, 80, 220), 6)
+            for lp, col in ((path, (0, 210, 255)), (self.line2(), (0, 210, 255)),
+                            (fixed_path(c["fixed_points"], "spell_line"), (255, 80, 220))):
+                if lp:
+                    cv2.polylines(after_dbg, [np.array(lp, np.int32)], False, col, 6)
             cv2.putText(after_dbg, f"POST-CHECK: {confirmed}/{checked} selected cards changed", (30, 55),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
             for x, y, kind, n in after_bar:
@@ -2164,51 +2889,168 @@ class Bot:
 
     def finish_battle(self):
         c = self.cfg
-        start, best, streak = time.time(), 0, 0
+        start, best, streak, held = time.time(), 0, 0, False
         last_rise = last_read = start  # troops dead/stuck = damage stops rising while we can still read it
+        ranked = getattr(self, "_ranked", False)  # ranked: damage + stars count, so never surrender for loot speed
+        m = self.model() if c["smart_farm"] and not ranked else None  # Smart: leave once looting is slower than average
         abilities = list(getattr(self, "_ability_cards", [])) if c["hero_abilities"] else []
-        while time.time() - start < c["battle_max_wait"]:
+        max_wait = 240 if ranked else c["battle_max_wait"]  # (a battle ends by itself: 30 s scouting + 3 min)
+        while time.time() - start < max_wait:
+            frame = self.shot()
             if abilities and time.time() - start >= c["hero_ability_delay"]:
-                for xy in abilities:  # a dead hero's greyed card just ignores the tap
+                # only heroes on the field: tapping a card still on the bar just selects it (no ability). One placed
+                # late by the deploy retry gets its tap on a later round
+                on = getattr(self, "_on_field", [])  # seen on the field while deploying: a hurt hero's bar isn't green
+                ready = [xy for xy in abilities if card_deployed(frame, xy[0]) or any(abs(xy[0] - t) <= 20 for t in on)]
+                for xy in ready:
+                    tap_note(f"ability x={xy[0]}")
                     self.adb.tap(*xy)
                     self.sleep(0.25)
-                self.log(f"Sent ability taps to {len(abilities)} hero/siege cards; activation isn't visually confirmed.")
-                abilities = []
-            frame = self.shot()
+                if ready:
+                    abilities = [xy for xy in abilities if xy not in ready]
+                    self.log(f"Tapped abilities of {len(ready)} heroes on the field"
+                             + (f" ({len(abilities)} not on the field yet)." if abilities else "."))
+                if time.time() - start > 60:
+                    abilities = []  # still not on the field after a minute: dead or never placed
+                if ready:
+                    continue  # the frame is from before the taps
             if self.pick_reward(frame):
                 continue
             if self.find(frame, "return_home_button"):
                 self.log("Battle ended on its own.")
+                if getattr(self, "_battle", None):
+                    self._battle["how"] = "ended"
                 return
             box = c["ocr_regions"].get("damage_percent_region")
             dmg = (damage_percent(frame, box) if box else None)
             if dmg is None or dmg > 100:
                 dmg = self.read(frame, "damage_percent_region", min_digits=1, thorough=False)
             if dmg is not None and dmg <= 100 and dmg >= best - 5:  # damage never goes down
-                last_read = time.time()
+                prev, last_read = (last_read, best), time.time()
                 if dmg > best:
                     last_rise = last_read
-                best = max(best, dmg)
-                streak = streak + 1 if dmg >= c["surrender_damage_threshold"] else 0
+                best = self._dmg = max(best, dmg)
+                # where the damage will be by the time a surrender goes through (~1 s: tap, the dialog, Okay) - a
+                # big army takes 10% a second near the end, so it's surrendered that much early. A reading far above
+                # the last one (a misread) needs a second look first
+                rate = min(12.0, max(0.0, (dmg - prev[1]) / max(0.3, last_read - prev[0])))
+                thr = c["surrender_damage_threshold"]
+                streak = streak + 1 if dmg + rate * 1.0 >= thr else 0
+                sure = streak >= c["damage_confirm_count"] or (streak and dmg - prev[1] <= 30)
                 self.emit("state", f"In battle - {dmg}% damage")
-                if streak >= c["damage_confirm_count"]:
-                    self.log(f"{dmg}% damage reached - surrendering.", "ok")
+                bt = getattr(self, "_battle", None)
+                if bt is not None:  # damage + loot still on the base, over time: what each surrender % would give
+                    regs = c["ocr_regions"]
+                    bt["curve"].append([round(time.time() - bt["time"], 1), best,
+                                        *(white_number(frame, regs[r]) if regs.get(r) else None
+                                          for r in ("loot_gold_region", "loot_elixir_region"))])
+                # lots of loot still on the base and still coming in (some taken in the last 10 s): play on
+                pts = [q for q in bt["curve"] if q[2] is not None and q[3] is not None] if bt is not None else []
+                left = pts[-1][2] + pts[-1][3] if pts else 0
+                ago = next((q for q in reversed(pts) if pts[-1][0] - q[0] >= 10), None)
+                hold = 0 < c["keep_looting_left"] <= left and (ago is None or ago[2] + ago[3] > left)
+                if m and bt is not None:  # smart: the loot of the last 8 s against the average farming rate
+                    then = next((q for q in reversed(pts) if pts[-1][0] - q[0] >= 8), None)
+                    # (not before the first star, when the win bonus is worth more than ~8 s of farming)
+                    sure = False  # (smart: the surrender % isn't used)
+                    if then and pts[-1][0] >= 15 and (best >= 50 or m["bonus"] < m["rate"] * 8):
+                        now_rate = (then[2] + then[3] - pts[-1][2] - pts[-1][3]) / (pts[-1][0] - then[0])
+                        sure = now_rate < m["rate"]
+                if ranked:
+                    sure = False
+                if sure and hold:
+                    sure = False
+                    if not held:
+                        held = True
+                        self.log(f"{dmg}% damage - {left / 1e6:.2f}M loot still on the base and still coming in: "
+                                 "playing on.")
+                if sure and m and bt is not None:
+                    self.log(f"{dmg}% damage - looting {now_rate * 60 / 1e6:.2f}M a minute now, below the "
+                             f"{m['rate'] * 60 / 1e6:.2f}M a minute average: surrendering (smart).", "ok")
+                    self._surrender_at = self.find(frame, "surrender_button")
+                    bt["how"] = "smart"
+                    break
+                if sure:
+                    self.log(f"{dmg}% damage reached - surrendering" + (f" (rising {rate:.0f}% a second: it'd be "
+                             f"past {thr:.0f}% by the time it goes through)" if dmg < thr else "") + ".", "ok")
+                    self._surrender_at = self.find(frame, "surrender_button")  # tapped at once, no new look
+                    if bt:
+                        bt["how"] = "surrender"
                     break
             stalled = time.time() - last_rise
             limit = c["damage_stall_seconds"] if best > 0 else max(45, c["damage_stall_seconds"])  # troops still walking in
-            if stalled > limit and time.time() - last_read < 3 * c["timer_poll_interval"] + 2:
+            if stalled > limit and not ranked and time.time() - last_read < 3 * c["timer_poll_interval"] + 2:
                 self.log(f"Damage stuck at {best}% for {stalled:.0f}s - troops are done, surrendering.", "ok")
+                if getattr(self, "_battle", None):
+                    self._battle["how"] = "stall"
                 break
-            self.sleep(c["timer_poll_interval"])
+            # close to the surrender % (or one read already past it): look again straight away - every 2 s there
+            # let the battle run on several % past the target before the second read confirmed it
+            near = m or streak or best >= c["surrender_damage_threshold"] - 15
+            self.sleep(0 if near else c["timer_poll_interval"])
         else:
-            self.log(f"{c['battle_max_wait']:.0f}s battle limit - surrendering.")
-        self.pick_reward(self.shot())
+            if ranked:  # never surrendered: the main loop looks at what's on the screen now
+                return self.log(f"Ranked battle: no end screen after {max_wait}s - looking again.", "warn")
+            self.log(f"{max_wait:.0f}s battle limit - surrendering.")
+        quick, self._surrender_at = getattr(self, "_surrender_at", None), None
+        if not quick:
+            self.pick_reward(self.shot())
         for name in ("surrender_button", "surrender_confirm_button"):
-            hit = self.wait_for(name, 6) or c["coords"].get(name)
+            hit = (quick if name == "surrender_button" else None) or self.wait_for(name, 6, poll=0.2) \
+                or c["coords"].get(name)  # (the Okay slides in: look often)
             if not hit:
                 self.log(f"Couldn't find '{name}'.", "warn")
                 return
             self.tap(hit, 0.8)
+
+    def loading_screen(self, frame):
+        """Screens where the only right move is to wait: the black Supercell logo, the Clash loading art, and the
+        white clouds between screens ('Searching for opponents...' - Back there would cancel the search)."""
+        m = float(frame.mean())
+        if m < 30:
+            return True
+        if m > 165 and float(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) < 60:
+            return True
+        return bool(self.v.find(frame, "loading_text", 0.8) or self.v.find(frame, "loading_logo", 0.8)
+                    or self.v.find(frame, "live_replay", 0.85))
+
+    def close_popup(self, frame):
+        """A window's red X (events, league overview, settings, news...): tap it. Only a bright red one near the
+        top right - a dimmed X sits under another layer. True if it tapped."""
+        H, W = frame.shape[:2]
+        hit = self.find_any_zoom(frame, "popup_close", 0.6)
+        if not hit or hit[0] < 0.7 * W or hit[1] > 0.3 * H:
+            return False
+        c = frame[max(0, hit[1] - 30):hit[1] + 30, max(0, hit[0] - 30):hit[0] + 30].astype(int)
+        if ((c[:, :, 2] > 160) & (c[:, :, 2] - c[:, :, 1] > 90) & (c[:, :, 2] - c[:, :, 0] > 90)).mean() < 0.45:
+            return False
+        self.log("Closing a popup (its X).")
+        self.tap(hit, 1.2)
+        return True
+
+    def event_chest(self, frame):
+        """Chest event (after a 'Claim Reward' victory): the chest room - tap the chest until it opens (4 hammer
+        taps for a common one), then the reward's Continue. Never Skip: that asks 'Skip Chest opening?' and needs a
+        Yes. The room is told by its scenery (Skip only shows sometimes). True if it was showing."""
+        in_room = lambda f: self.v.find(f, "chest_room", 0.78) or self.v.find(f, "chest_skip", 0.8)
+        hit = self.find(frame, "chest_continue")
+        if hit:
+            self.log("Event chest opened.", "ok")
+            self.tap(hit, 1.5)
+            return True
+        if not in_room(frame):
+            return False
+        for _ in range(10):
+            self.tap((960, 600), 0.8)
+            f = self.shot()
+            hit = self.find(f, "chest_continue")
+            if hit:
+                self.log("Event chest opened.", "ok")
+                self.tap(hit, 1.5)
+                return True
+            if not in_room(f):
+                return True  # moved on by itself
+        return True
 
     def pick_reward(self, frame):
         """'Pick a Reward!' (shown mid-battle at star milestones) covers Surrender until a card is taken. Take the
@@ -2232,14 +3074,19 @@ class Bot:
 
     # --- walls ---
     def walls_progress(self, paid):
-        """Walls just bought: move that many of the lowest walls up a level in this account's scan, so the
-        dashboard's Walls card is current without waiting for the next export (price / one wall = how many)."""
+        """Walls just bought: move them up a level in this account's scan, so the dashboard's Walls card is current
+        without waiting for the next export. Which level: the one whose upgrade costs what one wall cost."""
         sd = ((self.cfg.get("scans") or {}).get(self._last_name) or {}).get("home") or {}
         counts, mx, todo, _ = walls_left(sd)
-        low = min((lv for lv in counts if mx and lv < mx), default=None)
-        if low is None or not paid:
+        levels = [lv for lv in counts if mx and lv < mx]
+        if not counts:  # this account's scan has no walls (an old builder-list scan): the export has them all
+            self._need_wall_scan = True
+        if not levels or not paid:
             return
-        n = min(counts[low], max(1, round(paid / wiki_data()["home:wall"]["levels"][low]["cost"])))
+        unit = getattr(self, "_wall_unit_paid", None)
+        cost = lambda lv: wiki_data()["home:wall"]["levels"][lv]["cost"] if lv < len(wiki_data()["home:wall"]["levels"]) else 0
+        low = min(levels, key=lambda lv: abs(cost(lv) - unit)) if unit else min(levels)
+        n = min(counts[low], getattr(self, "_wall_n", None) or max(1, round(paid / (cost(low) or paid))))
         rows = [r for r in sd["items"] if r.get("key") == "home:wall"]
         for r in rows:
             if r["level"] == low:
@@ -2268,8 +3115,10 @@ class Bot:
         return wiki_data()["home:wall"]["levels"][min(lv for lv in counts if lv < mx)]["cost"]
 
     def spend_bank(self, storage, threshold=None):
-        thr = threshold or self.cfg["bank_spend_threshold"]
-        if not any((storage.get(c) or 0) >= thr for c in ("gold", "elixir")):
+        """Walls from the storage above the threshold (one amount, or {'gold': .., 'elixir': ..})."""
+        thr = lambda c: (threshold.get(c) if isinstance(threshold, dict) else threshold) \
+            or self.cfg["bank_spend_threshold"]
+        if not any((storage.get(c) or 0) >= thr(c) for c in ("gold", "elixir")):
             return False
         if time.time() < self._bank_backoff.get("builder", 0):
             return False
@@ -2281,10 +3130,13 @@ class Bot:
         did = False
         for cur in ("gold", "elixir"):
             val = storage.get(cur)
-            if val is None or val < (threshold or self.cfg["bank_spend_threshold"]):
+            if val is None or val < thr(cur):
                 continue
             if time.time() < self._bank_backoff.get(cur, 0):
                 continue
+            sv = self._saving_home
+            if sv and sv[0] == self._last_name and sv[2] == cur and time.time() < sv[3] and self.mode != "walls":
+                continue  # the upgrade plan is saving this resource for its next target: walls don't spend it
             self.sleep(0.5)
             region = self.cfg["ocr_regions"].get(f"bank_{cur}_region") or (0, 0, 1, 1)
             again = white_number(self.shot(), region)
@@ -2296,26 +3148,27 @@ class Bot:
                 continue
             did = True
             if self.buy_wall(cur, val):
-                self.walls_progress(getattr(self, "_wall_paid", 0))
+                break  # (both storages may have paid: the next look at the village reads them again)
+            elif getattr(self, "_no_wall_rows", False):  # no 'Wall' row on the list: they're all max here
+                self._bank_backoff.update(gold=time.time() + 6 * 3600, elixir=time.time() + 6 * 3600)
+                self.log("Walls: every wall on this account is max - not looking again for 6 h.", "ok")
+                break
             else:
                 self._bank_backoff[cur] = time.time() + 300
                 self.log(f"Couldn't buy a {cur} wall - trying again in 5 min.", "warn")
         return did
 
-    def find_wall_rows(self, frame):
-        """'Wall' rows in the open builder list, via Tesseract word search (clean white-on-dark text). Only inside
-        the list: a selected wall's own bar says 'Remove Wall' / 'Add Wall', and those must never be tapped."""
-        box = panel_box(frame)
-        if not HAVE_TESS or not box:
-            return []
-        x0, x1, y0, y1 = box
-        gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-        try:
-            d = pytesseract.image_to_data(gray, config="--psm 11", output_type=pytesseract.Output.DICT, timeout=8)
-        except Exception:
-            return []
-        return [(x0 + d["left"][i] + d["width"][i] // 2, y0 + d["top"][i] + d["height"][i] // 2)
-                for i, t in enumerate(d["text"]) if t.strip().lower().startswith("wall")]
+    def list_settled(self, timeout=4.0):
+        """A screenshot once the upgrade panel's list has stopped gliding (two frames alike)."""
+        prev, end = None, time.time() + timeout
+        while True:
+            f = self.shot()
+            box = panel_box(f)
+            roi = cv2.cvtColor(f[box[2]:box[3], box[0]:box[1]], cv2.COLOR_BGR2GRAY) if box else None
+            if roi is None or (prev is not None and prev.shape == roi.shape and cv2.absdiff(roi, prev).mean() < 1.5)                     or time.time() > end:
+                return f
+            prev = roi
+            self.sleep(0.3)
 
     def wall_fail(self, why, frame):
         cv2.imwrite(os.path.join(BASE_DIR, "debug_wall.png"), frame)
@@ -2335,12 +3188,20 @@ class Bot:
         red = (r > 170) & (r - g > 70) & (r - b > 50)
         return read_digit_blobs(white | red)
 
-    def upgrade_pair(self, frame):
+    def upgrade_pair(self, frame, name="wall_upgrade_hammers"):
         """The Upgrade More bar's two double-hammer Upgrade buttons as (gold, elixir) - gold is always the left one.
         Matched on the hammers only, so the price (1,500,000 / 5,000,000 ...) doesn't matter. None if not showing."""
-        t = self.v.template("wall_upgrade_hammers")
-        if t is None:
+        hits = self.wall_hammers(frame, name)
+        if len(hits) != 2 or abs(hits[0][0] - hits[1][0]) < 80 * frame.shape[1] / 1920:
             return None
+        return tuple(hits)
+
+    def wall_hammers(self, frame, name="wall_upgrade_hammers"):
+        """The Upgrade More bar's double-hammer Upgrade buttons, left to right: home has gold + elixir, the Builder
+        Base just Builder Gold (until its walls take Builder Elixir too)."""
+        t = self.v.template(name)
+        if t is None:
+            return []
         small = cv2.resize(frame, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_AREA)
         res = cv2.matchTemplate(small, t[2], cv2.TM_CCOEFF_NORMED)
         th, tw = t[1]
@@ -2352,89 +3213,353 @@ class Bot:
             hits.append((int(loc[0] / SCALE + tw / 2), int(loc[1] / SCALE + th / 2)))
             x0, y0 = loc
             res[max(0, y0 - th // 4):y0 + th // 4, max(0, x0 - tw // 2):x0 + tw // 2] = -1  # next peak elsewhere
-        if len(hits) != 2 or abs(hits[0][0] - hits[1][0]) < 80 * frame.shape[1] / 1920:
-            return None
-        return tuple(sorted(hits))
+        return sorted(h for h in hits if abs(h[1] - hits[0][1]) < 40)  # same bar row
 
-    def select_wall(self):
-        """Open the builder list, tap a 'Wall' row once the list has stopped sliding, close the list. Returns
-        the Upgrade More button if a wall really is selected (only walls have it), else None."""
-        icon = top_bar(self.shot(), "builder")[0]
-        frame = self.shot()
-        rows = self.find_wall_rows(frame)
-        if not rows:  # list not open yet
-            self.tap(icon, 1.2)
-            prev = None
-            for _ in range(10):
-                frame = self.shot()
-                rows = self.find_wall_rows(frame)
-                if rows:
+    def select_wall(self, kind="builder"):
+        """Open the builder list (kind 'bb_builder': the Builder Base's), tap a 'Wall' row once the list has stopped
+        sliding, close the list. Returns the Upgrade More button if a wall really is selected, else None."""
+        icon = top_bar(self.shot(), kind)[0]
+        # 1) the whole list once: every 'Wall xN' level and its price (the list's order changes between openings -
+        #    a 'Suggested' section moves rows around - so the first Wall row seen isn't necessarily the one to buy)
+        #    Faster when this account's walls are known (planner scan): the lowest level's row - its price at any
+        #    discount - is tapped the moment it shows, and only rows priced like a wall get their name read
+        wl = (wiki_data().get("home:wall") or {}).get("levels") or []
+        near = lambda p, c: abs(p - c) <= max(c * 0.012, 600)
+        target, keep = [], None
+        if kind == "builder" and wl:
+            counts, mx, _, _ = walls_left(((self.cfg.get("scans") or {}).get(self._last_name) or {}).get("home") or {})
+            low = min((lv for lv in counts if mx and lv < mx), default=None)
+            target = [wl[low]["cost"] * f for f in DISCOUNTS] if low is not None and low < len(wl) else []
+            costs = [lv["cost"] * f for lv in wl for f in DISCOUNTS]
+            keep = lambda p: any(near(p, c) for c in costs)
+        budget = getattr(self, "_wall_budget", None)
+        if panel_box(self.shot()):
+            self.tap(icon, 1.0)  # close + reopen: from the top
+        self.tap(icon, 1.3)
+        prices, prev, opened, hit = set(), None, False, None
+        for _ in range(16):
+            f = self.list_settled()
+            box = panel_box(f)
+            if not box:
+                if self.v.find(f, "all_upgrades_complete", 0.75):  # a fully maxed village: no list at all
+                    opened = True
                     break
-                box = panel_box(frame)
-                if not box:  # not open (yet): never swipe then - it would drag the village (onto the boat...)
-                    self.sleep(0.6)
-                    continue
-                roi = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)[150:-150:4, ::4]
-                if prev is not None and cv2.absdiff(roi, prev).mean() < 2:
-                    break  # list stopped moving: reached the bottom
-                prev = roi
-                self.scroll_panel(box)  # inside the list only
-        if not rows:
-            return None
-        for _ in range(6):  # wait until two reads agree on where the row is (the list glides after a swipe)
-            self.sleep(0.4)
-            again = self.find_wall_rows(self.shot())
-            if again and abs(again[0][1] - rows[0][1]) <= 4:
-                rows = again
+                self.sleep(0.6)
+                continue
+            opened = True
+            rows = list_rows(f, keep)
+            walls = [r for r in rows if is_wall(r[0])]
+            prices |= {r[1] for r in walls}
+            hit = next((r for r in walls if any(near(r[1], t) for t in target) and box[2] + 40 < r[3][1] < box[3] - 40),
+                       None)
+            if hit:
                 break
-            rows = again or rows
-        # one 'Wall xN' row per level, not in price order ('Wall x112 1,500,000' above 'Wall x184 1,000,000'):
-        # take the cheapest affordable one. A row at the bottom edge may have another just under it - nudge up.
-        box = panel_box(self.shot())
-        if box and max(y for _, y in rows) > box[3] - 90:
-            cx = (box[0] + box[1]) // 2
-            self.adb.swipe(cx, box[3] - 60, cx, box[3] - 260, 700)
-            self.sleep(1.2)
-            rows = self.find_wall_rows(self.shot()) or rows
-        f = self.shot()
-        box = panel_box(f)
-        if box and len(rows) > 1:  # unaffordable prices are red, read as None: those go last
-            rows = sorted(rows, key=lambda r: white_number(f, (box[1] - 200, r[1] - 20, box[1] - 10, r[1] + 20))
-                          or 10 ** 12)
+            sig = [r[:2] for r in rows]
+            if sig == prev:
+                break  # didn't move: the bottom
+            prev = sig
+            self.scroll_panel(box)
+        if hit and (budget is None or hit[1] <= budget):  # the lowest level, on screen now: tap it right away
+            prices = {hit[1]}
+        self._no_wall_rows = opened and not prices  # the list opened, read to the end: no 'Wall' row = all max
+        if not prices:
+            if panel_box(self.shot()):
+                self.tap(icon, 1.0)
+            return None
+        budget = getattr(self, "_wall_budget", None)
+        fits = [p for p in prices if budget is None or p <= budget]
+        self._wall_too_dear = None if fits else min(prices)
+        if not fits:  # not even one wall of the cheapest level: nothing to select
+            self.tap(icon, 1.0)
+            return None
+        want = min(fits)  # the cheapest level we can pay
+        rows = [hit[3]] if hit and hit[1] == want else []
+        # 2) (not known which level is the lowest) back to the top, then down until that level's row is on screen -
+        #    tapped where it is NOW
+        if not rows:
+            self.tap(icon, 1.0)
+            self.tap(icon, 1.3)
+        for _ in range(0 if rows else 16):
+            f = self.list_settled()
+            box = panel_box(f)
+            if not box:
+                break
+            rows = [r[3] for r in list_rows(f, keep) if is_wall(r[0]) and r[1] == want
+                    and box[2] + 40 < r[3][1] < box[3] - 40]
+            if rows:
+                break
+            self.scroll_panel(box)
+        if not rows:
+            if panel_box(self.shot()):
+                self.tap(icon, 1.0)
+            return None
+        self._wall_unit = want  # one wall of that row (list price)
         self.tap(rows[0], 1.2)
         f = self.shot()
         if panel_box(f):  # the list sometimes stays open over the buttons: its icon closes it
             self.tap(icon, 1.2)
         name = self.selected_label(self.shot())[0]
-        other = wiki_key(name, "home") if name else None  # only walls have Upgrade More - this just catches a
-        if other and other != "home:wall":                # clearly different building ('Cannon (Level 21)')
+        other = (wiki_key(name, "home") if kind == "builder" else None if is_wall(name) else name) if name else None
+        if other and other != "home:wall":  # only walls have Upgrade More - this catches a clearly different
+            # building ('Cannon (Level 21)')
             self.log(f"Wall upgrade: the tap selected '{name}', not a wall.", "warn")
             return None
         end = time.time() + 3  # only walls have 'Upgrade More' (greyed/red when it's the only wall of its level)
         while True:
             f = self.shot()
-            if self.upgrade_pair(f):  # Upgrade More bar already open: its greyed 'Remove Wall' isn't Upgrade More
+            if (self.upgrade_pair(f) if kind == "builder" else self.wall_hammers(f)):  # Upgrade More bar already
+                # open: its greyed 'Remove Wall' isn't Upgrade More
                 return "open"
             hit = self.find(f, "upgrade_more_button") or self.find(f, "upgrade_more_disabled")
             if hit or time.time() > end:
                 return hit
             self.sleep(0.5)
 
-    def buy_wall(self, cur, balance=None):
+    def wall_rows(self, icon):
+        """Open the builder list and read its 'Wall xN' rows: [(price, count, (x, y) now)], the list left on the page
+        that shows them. This account's wall rows started on page N last time: dragged straight there (no reading on
+        the way), and only rows priced like a wall get their name read (the slow part)."""
+        wl = (wiki_data().get("home:wall") or {}).get("levels") or []
+        costs = [lv["cost"] * f for lv in wl for f in DISCOUNTS]
+        keep = (lambda p: any(abs(p - c) <= max(c * 0.012, 600) for c in costs)) if costs else None
+        acc = self._last_name or "?"
+        skip = self.__dict__.setdefault("_wall_page", {}).get(acc, 0)
+        if panel_box(self.shot()):
+            self.tap(icon, 1.0)  # close + reopen: from the top
+        self.tap(icon, 1.3)
+        f = self.list_settled()
+        for _ in range(max(0, skip - 1)):  # straight to just above where the walls were (rows move a little)
+            box = panel_box(f)
+            if not box:
+                break
+            self.scroll_panel(box)
+            f = self.shot()
+        page, prev, seen = max(0, skip - 1), None, {}
+        for _ in range(16):
+            f = self.list_settled()
+            box = panel_box(f)
+            if not box:
+                self._no_list = bool(self.v.find(f, "all_upgrades_complete", 0.75))
+                return []
+            rows = list_rows(f, keep)
+            walls = [(r[1], count_of(r[0]), r[3]) for r in rows if is_wall(r[0]) and box[2] + 40 < r[3][1] < box[3] - 40]
+            if walls and acc not in self._wall_page or (walls and not seen):
+                self._wall_page[acc] = page
+            for pr, n, _ in seen.values():  # rows from earlier pages: their spot is gone (scrolled off)
+                seen[pr] = (pr, n, None)
+            for w in walls:
+                seen[w[0]] = w
+            sig = [r[:2] for r in rows]
+            # every wall row seen: some on this page and the rows under the last of them aren't walls (or the end)
+            below = [r for r in rows if walls and r[3][1] > max(w[2][1] for w in walls)]
+            if walls and (below and not is_wall(below[0][0]) or sig == prev):
+                return [(pr, n, xy) for pr, n, xy in walls] + [v for k, v in seen.items() if k not in {w[0] for w in walls}]
+            if sig == prev:  # the end of the list
+                break
+            prev = sig
+            self.scroll_panel(box)
+            page += 1
+        return list(seen.values())
+
+    def buy_home_walls(self, cur, balance, region):
+        """Home walls, in as few trips into the builder list as possible: the 'Wall xN' row whose walls spend the
+        most of `balance` in one go (count x price - a lone cheap wall would waste the trip), all of them bought
+        together (Upgrade More, Add Wall up to what's affordable), then - with the bar still open - the same walls'
+        next level too if the storage still pays for it. True if anything was bought."""
+        icon = top_bar(self.shot(), "builder")[0]
+        self._no_list = False
+        rows = self.wall_rows(icon)
+        self._no_wall_rows = (not rows or self._no_list) and not self.wall_price()  # the scan must agree: a
+        # misread list (dim screen) once 'saw' no Wall row while 325 walls were left
+        if not rows:
+            if panel_box(self.shot()):
+                self.tap(icon, 1.0)
+            return False
+        if balance is None:
+            balance = max(pr for pr, _, _ in rows)
+        best = max(rows, key=lambda r: (min(r[1], balance // r[0]) * r[0], -r[0]))  # most spent, then cheapest
+        price, count, xy = best
+        if price > balance:
+            self._wall_too_dear = min(pr for pr, _, _ in rows)
+            self.tap(icon, 1.0)
+            return False
+        self._wall_too_dear = None
+        hit = None  # the row where it is NOW (the list may have glided; a row from an earlier page: scroll back)
+        for _ in range(6):
+            f = self.list_settled()
+            box = panel_box(f)
+            if not box:
+                break
+            hit = next((r[3] for r in list_rows(f, lambda p: p == price) if is_wall(r[0]) and r[1] == price
+                        and box[2] + 40 < r[3][1] < box[3] - 40), None)
+            if hit:
+                break
+            self.scroll_panel(box, up=True)
+        if not hit:
+            self.log("Wall upgrade: lost the wall row in the builder list.", "warn")
+            if panel_box(self.shot()):
+                self.tap(icon, 1.0)
+            return False
+        self.tap(hit, 1.2)
+        if panel_box(self.shot()):
+            self.tap(icon, 1.2)
+        txt = self.selected_label(self.shot(), raw=True) or self.selected_label(self.shot(), raw=True)
+        # 'Wall (Level 15)' somewhere in the read (the level part / lines above it may come out garbled), or the
+        # bar's Upgrade More / Remove Wall (only walls have it): never buy anything but walls
+        name = " ".join(txt.split())
+        f = self.shot()
+        if not (re.search(r"(?i)\bwall\b(?!\s*wreck)", name) or self.find(f, "upgrade_more_button")
+                or self.find(f, "upgrade_more_disabled") or self.upgrade_pair(f)):
+            self.wall_fail(f"the tap selected '{name or 'something unreadable'}', not a wall - left it", self.shot())
+            return False
+        bought = False
+        n_sel = None  # walls in the selection (known after the first purchase)
+        for go in range(3):  # this level, then (bar still open) the same walls' next levels
+            n_want = min(count, balance // price) if go == 0 else None
+            r = self.wall_bar_buy(cur, balance, price if go == 0 else None, n_want, region, n_sel)
+            if not r:
+                break
+            bought, (paid, after, n_sel) = True, r
+            balance = after if after is not None else balance - paid
+            other = "elixir" if cur == "gold" else "gold"  # the other storage can pay the next level too
+            oreg = self.cfg["ocr_regions"].get(f"bank_{other}_region")
+            obal = white_number(self.shot(), oreg) if oreg else None
+            if obal and obal > balance:
+                cur, balance, region = other, obal, oreg
+        return bought
+
+    def wall_bar_buy(self, cur, balance, unit, n_want, region, n_sel=None):
+        """A wall is selected: buy its upgrade in `cur` - n_want walls of its level (Upgrade More + Add Wall /
+        Remove Wall until it's what `balance` pays), or the selection as it stands (unit None: the bar left open
+        after a purchase). (price paid, storage after) or None. Never gems: only a dialog that says Walls + `cur`."""
+        k = self.shot().shape[1] / 1920
+        # several walls' bar (Remove Wall, Add Wall, gold, elixir, rings): double-hammer buttons; one wall's bar
+        # (Info, Select Row, Upgrade More, gold, elixir, rings): single hammers
+        pair, single, end = None, False, time.time() + 4
+        while not pair and time.time() < end:
+            f = self.shot()
+            pair = self.upgrade_pair(f)
+            if not pair:
+                pair = self.upgrade_pair(f, "wall_upgrade_hammer")
+                single = bool(pair)
+            if not pair:
+                self.sleep(0.3)
+        if not pair:
+            return None
+        if single and n_want and n_want >= 2:  # Upgrade More: the bar for several walls of this level
+            self.tap((pair[0][0] - int(214 * k), pair[0][1] + int(12 * k)), 1.2)
+            p2, end = None, time.time() + 3
+            while time.time() < end:
+                p2 = self.upgrade_pair(self.shot())
+                if p2:
+                    break
+                self.sleep(0.3)
+            if p2:  # (still one wall's bar: 'No more walls at that level' - just this one, then)
+                pair, single = p2, False
+        btn = pair[0] if cur == "gold" else pair[1]
+        cost = self.bar_price(self.shot(), btn)
+        if not cost:
+            return None  # (maxed: no price on the button)
+        if not unit and n_sel:  # the bar left open: its walls' next level - one wall's price from the total
+            unit = cost / n_sel
+        if not single:  # Remove Wall, Add Wall, gold, elixir, rings: walls added / dropped to fit the balance
+            add = (pair[0][0] - int(212 * k), pair[0][1] + int(12 * k))
+            remove = (pair[0][0] - int(422 * k), pair[0][1] + int(12 * k))
+            per = unit or cost
+            target = min(n_want or 999, balance // per) * per if per else cost
+            same = 0
+            while cost + per <= min(balance, target) and same < 2:  # quick bursts, then the total read again
+                for _ in range(min(int((min(balance, target) - cost) // per), 20)):
+                    self.adb.tap(*add)
+                    time.sleep(0.15)
+                self.sleep(0.6)
+                new = self.bar_price(self.shot(), btn)
+                same = same + 1 if new == cost else 0  # no more walls of this level to add
+                cost = new or cost
+            if per > balance:  # not even one of these walls: nothing to remove down to
+                return None
+            for _ in range(3):  # exactly the walls too many in one burst, read again; stop if nothing changed
+                if cost <= balance:
+                    break
+                for _ in range(min(int(-(-(cost - balance) // per)), 60)):
+                    self.adb.tap(*remove)
+                    time.sleep(0.15)
+                self.sleep(0.6)
+                new = self.bar_price(self.shot(), btn)
+                if not new or new == cost:
+                    break
+                cost = new
+        if cost > balance:
+            return None
+        self.tap(btn, 1.0)
+        if single:  # one wall: the normal upgrade window - its green Confirm must show the same price
+            ok, shown, end = None, None, time.time() + 6
+            while not ok and time.time() < end:
+                ok, shown = self.resource_confirm("builder")
+                if not ok:
+                    self.sleep(0.3)
+            if not ok or shown != cost:
+                self.wall_fail(f"upgrade window didn't check out (price {shown} vs {cost})", self.shot())
+                return None
+        else:  # 'Upgrade Walls' dialog: it must say Walls + this currency + a price, never gems
+            ok = self.wait_for("wall_okay_button", 3, poll=0.3)
+            frame = self.shot()
+            if self.v.find(frame, "goblin_gem_prompt", 0.85):
+                self.adb.back()
+                self._bank_backoff["builder"] = time.time() + 600
+                self.wall_fail("every builder is busy (the goblin builder asked for gems - declined)", frame)
+                return None
+            h, w = frame.shape[:2]
+            try:
+                text = pytesseract.image_to_string(cv2.cvtColor(frame[h * 2 // 5:h * 11 // 20, w // 4:w * 3 // 4],
+                                                                cv2.COLOR_BGR2GRAY), timeout=8).lower()
+            except Exception:
+                text = ""
+            if not ok or "wall" not in text or cur not in text or "gem" in text:
+                self.wall_fail(f"upgrade dialog didn't check out ({text.strip()[:80]!r})", frame)
+                return None
+        self.tap(ok, self.cfg["bank_post_spend_delay"])
+        after = white_number(self.shot(), region) if region else None
+        if after is not None and after > balance - cost * 0.9:
+            self.sleep(1.2)  # the counter animates down
+            after = white_number(self.shot(), region)
+        if after is not None and after > balance - cost * 0.9:
+            self.wall_fail(f"{cur} didn't drop ({balance:,} -> {after:,}), so it didn't go through", self.shot())
+            return None
+        per = unit or cost
+        n = max(1, round(cost / per))
+        self.bump("walls", n)
+        self._wall_paid, self._wall_n, self._wall_unit_paid = cost, n, per
+        self.walls_progress(cost)
+        self.log(f"Bought {n} wall upgrade{'s' if n > 1 else ''} for {cost:,} {cur}"
+                 + (f" ({balance:,} -> {after:,})." if after is not None else "."), "ok")
+        return cost, after, n
+
+    def buy_wall(self, cur, balance=None, kind="builder"):
         """Builder list -> 'Wall' row (selects a wall) -> close list -> Upgrade More -> Upgrade in `cur`
-        -> Okay, but only if the dialog really says it upgrades Walls for `cur` (never gems)."""
+        -> Okay, but only if the dialog really says it upgrades Walls for `cur` (never gems). kind 'bb_builder':
+        the Builder Base's walls (its Upgrade More bar starts at 1 wall: Add Wall until it's what we can pay)."""
         region = self.cfg["ocr_regions"].get(f"bank_{cur}_region")
         frame = self.shot()
         if balance is None and region:
             balance = white_number(frame, region)
+        if kind != "bb_builder":
+            return self.buy_home_walls(cur, balance, region)
         for attempt in range(3):  # a slid list can land the tap on the wrong building: just try again
             # always a fresh pick from the list: a bar left from the last purchase holds walls a level higher now
-            more = self.select_wall()
-            if more:
+            self._wall_budget = balance
+            more = self.select_wall(kind)
+            if getattr(self, "_wall_too_dear", None):
+                self.log(f"Walls: the cheapest wall level costs {self._wall_too_dear:,} - {cur} is {balance:,}, "
+                         "not enough yet.")
+                return False
+            if more or self._no_wall_rows:  # no wall on the list at all: retrying won't help
                 break
             self.log(f"Wall upgrade: didn't get a wall selected (attempt {attempt + 1}/3) - retrying.")
         else:
             return self.wall_fail("couldn't select a wall", self.shot())
+        if not more:
+            return False  # every wall is max (the caller says so)
         f = self.shot()
         lab = f[more[1] + 10:more[1] + 50, more[0] - 70:more[0] + 70].astype(int) if more != "open" else None
         disabled = lab is not None and ((lab[:, :, 2] > 170) & (lab[:, :, 2] - lab[:, :, 1] > 70) & (lab[:, :, 2] - lab[:, :, 0] > 50)).mean() > 0.08
@@ -2456,22 +3581,40 @@ class Bot:
                 self.tap(more, 1.2)
             pair, end = None, time.time() + 4
             while not pair and time.time() < end:
-                pair = self.upgrade_pair(self.shot())
+                pair = self.wall_hammers(self.shot())
                 if not pair:
                     self.sleep(0.4)
-            if not pair:
+            if not pair or (cur != "gold" and len(pair) < 2):
                 return self.wall_fail("Upgrade More bar's Upgrade buttons not found", self.shot())
             btn = pair[0] if cur == "gold" else pair[1]
-            for _ in range(20):  # Upgrade More selects a whole row: drop walls (-1) until it's affordable
+            k = f.shape[1] / 1920
+            # bar layout: Remove Wall, Add Wall, gold, elixir
+            remove = (pair[0][0] - int(424 * k), pair[0][1] + int(12 * k))
+            if balance:  # it starts with 1 wall: add walls while the next one is affordable
+                unit = self.bar_price(self.shot(), btn)
+                add = (pair[0][0] - int(211 * k), pair[0][1] + int(12 * k))
+                cost, same = unit, 0
+                while unit and cost and cost + unit <= balance and same < 2:  # quick bursts, then re-read the total
+                    for _ in range(min((balance - cost) // unit, 20)):     # (taps that fast can drop a few)
+                        self.adb.tap(*add)
+                        time.sleep(0.15)
+                    self.sleep(0.6)
+                    new = self.bar_price(self.shot(), btn)
+                    same = same + 1 if new == cost else 0  # no more walls of this level to add
+                    cost = new
+            for _ in range(20):  # a burst overshot: drop walls (-1) until it's affordable
                 f = self.shot()
                 cost = self.bar_price(f, btn)
                 if cost is None or balance is None or cost <= balance:
                     break
-                k = f.shape[1] / 1920  # bar layout is fixed: Remove Wall, Add +10, Add +1, gold Upgrade, elixir Upgrade
-                self.tap((pair[0][0] - int(612 * k), pair[0][1] + int(12 * k)), 0.7)
+                self.tap(remove, 0.7)
             self.tap(btn, 1.2)
         ok = self.wait_for("wall_okay_button", 3 if want is None else 1)  # it animates in (slower at 30 FPS)
         frame = self.shot()
+        if self.v.find(frame, "goblin_gem_prompt", 0.85):  # 'Hey Chief!' - every builder busy: the goblin wants gems
+            self.adb.back()
+            self._bank_backoff["builder"] = time.time() + 600
+            return self.wall_fail("every builder is busy (the goblin builder asked for gems - declined)", frame)
         if ok:  # 'Upgrade Walls' dialog: check it says Walls + this currency + a price, never gems
             h, w = frame.shape[:2]
             try:
@@ -2479,12 +3622,15 @@ class Bot:
                                                                 cv2.COLOR_BGR2GRAY), timeout=8).lower()
             except Exception:
                 text = ""
-            price = max((int(x) for x in re.findall(r"\d{4,}", text.replace(" ", "").replace(",", ""))), default=None)
-            if "wall" not in text or cur not in text or "gem" in text or price is None:
+            price = wall_dialog_price(text, cur)
+            if price is None:
                 return self.wall_fail(f"upgrade dialog didn't check out ({text.strip()[:80]!r})", frame)
         else:  # single wall: the normal upgrade window - the green resource Confirm must show the same price
-            ok = self.wait_for("confirm_wall_upgrade_button", 4)
-            shown = white_number(self.shot(), (ok[0] - 160, ok[1] + 12, ok[0] + 130, ok[1] + 75)) if ok else None
+            ok, shown, end = None, None, time.time() + 6
+            while not ok and time.time() < end:  # (the window slides in)
+                ok, shown = self.resource_confirm("builder")
+                if not ok:
+                    self.sleep(0.4)
             if not ok or not want or shown != want:
                 return self.wall_fail(f"upgrade window didn't check out (price {shown} vs {want})", self.shot())
             price = want
@@ -2498,9 +3644,11 @@ class Bot:
         if balance is not None and after is not None and after > balance - price * 0.9:
             return self.wall_fail(f"{cur} didn't drop ({balance:,} -> {after:,}), so it didn't go through",
                                   self.shot())
-        self.bump("walls")
-        self._wall_paid = price
-        self.log(f"Bought a wall upgrade for {price:,} {cur}"
+        unit = getattr(self, "_wall_unit", None) if want is None else price  # Upgrade More buys a whole row
+        n = max(1, round(price / unit)) if unit else 1
+        self.bump("walls", n)
+        self._wall_paid, self._wall_n, self._wall_unit_paid = price, n, unit
+        self.log(f"Bought {n} wall upgrade{'s' if n > 1 else ''} for {price:,} {cur}"
                  + (f" ({balance:,} -> {after:,})." if balance is not None and after is not None else "."), "ok")
         return True  # the wall bar left open doesn't block Attack
 
@@ -2552,27 +3700,26 @@ class Bot:
         L, R, U, D = (600, 500, 1300, 500), (1300, 500, 600, 500), (960, 300, 960, 700), (960, 700, 960, 300)
         usual = [(700, 450, 1300, 250)] * 3 if to == "builder" else [(1300, 300, 800, 600)] * 3
         sweep = usual + [L] * 3 + [U] * 2 + [R] * 5 + [D] * 4 + [L] * 5 + [U] * 2
+        if to == "home":
+            self.bb_collect()  # collectors + the Elixir Cart before leaving (it moves the camera, so first)
         for _ in range(2):
-            boat = self.find_any_zoom(self.shot(), "bb_boat")
+            boat = self.find_any_zoom(self.shot(), "bb_boat", 0.85)
             if not boat:  # zoomed in (e.g. after an upgrade on the far village): zoom out so the sweep covers the map
                 zoom_out(self.adb)
                 self.sleep(0.8)
-                boat = self.find_any_zoom(self.shot(), "bb_boat")
+                boat = self.find_any_zoom(self.shot(), "bb_boat", 0.85)
             for mv in sweep:
                 if boat:
                     break
                 self.adb.swipe(*mv, 450)
                 self.sleep(0.9)
-                boat = self.find_any_zoom(self.shot(), "bb_boat")
+                boat = self.find_any_zoom(self.shot(), "bb_boat", 0.85)
             if boat:
-                if to == "home":
-                    self.bb_collect()
-                    boat = self.find_any_zoom(self.shot(), "bb_boat") or boat
-                if boat[1] < 200 or boat[0] > 1500:  # under the resource bars: a tap there opens the bar's
+                if boat[1] < 200 or boat[0] > 1500 or boat[1] > 800:  # under the resource bars / by the bottom buttons: a tap there opens the bar's
                     # tooltip (which then hides the boat) - drag the map to bring the boat toward the middle
                     self.adb.swipe(960, 540, 960 + (960 - boat[0]) // 2, 540 + (540 - boat[1]) // 2, 600)
                     self.sleep(1.0)
-                    boat = self.find_any_zoom(self.shot(), "bb_boat") or boat
+                    boat = self.find_any_zoom(self.shot(), "bb_boat", 0.85) or boat
                 self.tap(boat, 2.0)
                 if to == "home":
                     end, ok = time.time() + 25, False  # either home Attack! skin counts
@@ -2597,20 +3744,66 @@ class Bot:
         # only bubbles in the open middle: one sitting over the edge buttons (Season Pass, Attack, Shop, the
         # resource bars...) would tap that button instead. It gets collected another time.
         safe = lambda p: 0.13 * W < p[0] < 0.87 * W and 0.11 * H < p[1] < 0.76 * H
-        # the Elixir Cart sits up by the dock: its bubble is often off the top edge, so tap the cart itself
-        cart = self.find_any_zoom(f, "bb_cart", 0.75)
-        cart = [cart] if cart and 0.13 * W < cart[0] < 0.76 * W and cart[1] < 0.76 * H else []
-        for xy in cart + list(filter(safe, self.matches(f, "bb_elixir_bubble", 0.7)
-                                     + self.matches(f, "bb_gold_bubble", 0.7) + self.matches(f, "bb_gem_bubble", 0.7))):
+        cart = False
+        for xy in filter(safe, self.matches(f, "bb_elixir_bubble", 0.7) + self.matches(f, "bb_gold_bubble", 0.7)
+                         + self.matches(f, "bb_gem_bubble", 0.7)):
             self.tap(xy, 1.0)
+            if self.find(self.shot(), "bb_cart_title"):  # that bubble was the cart's
+                self.cart_window()
+                cart = True
+        if not cart and not self.bb_cart():
+            self.log("Builder Base: no Elixir Cart to collect (its bubble only shows with elixir in it).")
+
+    def cart_window(self):
+        """The Elixir Cart window is open: Collect if the button is green (grey = nothing in it), then close."""
+        f = self.shot()
+        btn = self.find(f, "bb_cart_collect")
+        if btn:
+            hsv = cv2.cvtColor(f[btn[1] - 25:btn[1] + 25, btn[0] - 90:btn[0] + 90], cv2.COLOR_BGR2HSV)
+            if ((hsv[:, :, 0] > 30) & (hsv[:, :, 0] < 90) & (hsv[:, :, 1] > 120)).mean() > 0.25:
+                self.tap(btn, 1.2)
+                self.log("Builder Base: collected the Elixir Cart.", "ok")
+            else:
+                self.log("Builder Base: the Elixir Cart has nothing to collect yet.")
+        self.adb.back()
+        self.sleep(1.0)
+
+    def bb_cart(self):
+        """The Elixir Cart stands by the dock, next to the boat - often off the top of the screen. Bring the dock
+        into the middle, then tap the cart (found by its bubble / look / usual spot)."""
+        zoom_out(self.adb)
+        self.sleep(0.8)
+        boat = self.find_any_zoom(self.shot(), "bb_boat", 0.85)
+        for _ in range(4):  # the dock is at the top right of the island: look that way (as the boat trip does)
+            if boat:
+                break
+            self.adb.swipe(1300, 300, 800, 600, 450)
+            self.sleep(0.9)
+            boat = self.find_any_zoom(self.shot(), "bb_boat", 0.85)
+        if not boat:  # the boat hides behind the side buttons at the map's edge - but the cart's bubble may show
             f = self.shot()
-            if self.find(f, "bb_cart_title"):
-                btn = self.find(f, "bb_cart_collect")
-                if btn:
-                    self.tap(btn, 1.2)
-                    self.log("Builder Base: collected the Elixir Cart.", "ok")
-                self.adb.back()
-                self.sleep(1.0)
+            for xy in [p for p in self.matches(f, "bb_elixir_bubble", 0.7) if 250 < p[0] < 1650 and 150 < p[1] < 820]:
+                self.tap(xy, 1.2)
+                if self.find(self.shot(), "bb_cart_title"):
+                    return self.cart_window() or True
+            return
+        if abs(boat[0] - 1150) > 120 or abs(boat[1] - 520) > 120:  # dock into the middle: the cart is beside it
+            self.adb.swipe(960, 540, 960 + 1150 - boat[0], 540 + 520 - boat[1], 900)
+        self.sleep(1.5)  # the map glides on after a drag
+        f = self.shot()
+        boat = self.find_any_zoom(f, "bb_boat") or boat
+        near = lambda p: (abs(p[0] - boat[0]) < 650 and abs(p[1] - boat[1]) < 450 and 250 < p[0] and 120 < p[1] < 820
+                          and (p[0] < 1450 or p[1] > 320))  # ...and clear of the resource bars / buttons
+        # where the cart is: its bubble (shows when there's elixir in it - an empty cart has nothing to collect) or
+        # its full look. Never a guessed spot: the dock's layout differs by Builder Hall level, and a blind tap can
+        # select an obstacle ('Remove').
+        spots = sorted(filter(near, self.matches(f, "bb_elixir_bubble", 0.7)),
+                       key=lambda p: abs(p[0] - boat[0]) + abs(p[1] - boat[1]))
+        spots += list(filter(near, filter(None, [self.find_any_zoom(f, "bb_cart", 0.75)])))
+        for xy in spots[:3]:
+            self.tap(xy, 1.2)
+            if self.find(self.shot(), "bb_cart_title"):
+                return self.cart_window() or True
 
     def bb_bonus(self, name):
         """Collect the 'Star Bonus!' popup if it's showing. True if one was collected just now."""
@@ -2647,7 +3840,7 @@ class Bot:
         """(earned, needed) of today's star bonus from the Builder Base Attack button, or None."""
         return read_counter(f, BB_STARS)
 
-    def bb_attack(self):
+    def bb_attack(self, quick=False):
         """One Builder Base battle: Attack -> Find Now -> drop every card on the open ground at the left ->
         Battle Machine ability -> wait for Return Home. Builder Base bases can't be skipped; loot isn't read."""
         for _ in range(2):  # the first tap only deselects a building that's still selected
@@ -2656,7 +3849,14 @@ class Bot:
             if find:
                 break
         if not find:
+            if self.close_popup(self.shot()):  # the Start Attack window, but 'Attack available in 1m 22s' instead
+                if not getattr(self, "_bb_cooling", False):  # of Find Now: wait it out (said once, not every try)
+                    self._bb_cooling = True
+                    self.log("Builder Base: the next attack isn't available yet (game cooldown) - waiting.")
+                self.sleep(30)
+                return None
             return self.log("Builder Base: Find Now didn't show.", "warn")
+        self._bb_cooling = False
         self.tap(find, 1.0)
         cards, end = [], time.time() + 40
         while not cards and time.time() < end:  # matchmaking, then the battle screen with the troop bar
@@ -2672,8 +3872,13 @@ class Bot:
         self.sleep(0.6)
         self.bump("attacks")
         self._bb_first_deploy = None
-        self.bb_deploy(cards)
-        self.log(f"Builder Base: attacking with {len(cards)} cards.", "ok")
+        if quick:  # Elixir Farm: one troop down, surrender at once
+            one = next((c for c in cards if c[2] != "hero"), cards[0])
+            self.bb_deploy([(one[0], one[1], one[2], 1)])
+            self.bb_surrender()
+        else:
+            self.bb_deploy(cards)
+            self.log(f"Builder Base: attacking with {len(cards)} cards.", "ok")
         end = (self._bb_first_deploy or time.time()) + max(1, float(self.cfg.get("bb_battle_max_wait", 30)))
         while time.time() < end:  # the battle ends by itself once every troop is down (or the timer runs out)
             self.sleep(min(6, max(0.1, end - time.time())))
@@ -2681,7 +3886,7 @@ class Bot:
             done = self.find(f, "bb_return_home")
             if done:
                 self.tap(done, 3.0)
-                if not self.wait_for("bb_attack_button", 15):
+                if not self.bb_home():
                     return None
                 if self.mode.startswith("bb_"):  # the session's Builder Base loot / hour: storage after every battle
                     self.sleep(1.5)
@@ -2698,6 +3903,33 @@ class Bot:
                 self.log(f"Builder Base: couldn't find '{name}' to surrender.", "warn")
                 return None
             self.tap(hit, 0.8)
+
+    def bb_home(self, timeout=15):
+        """Wait for the Builder Base village (its Attack button), closing news / event popups that land on it
+        after a battle ('Town Hall Cup Finals'...). The button's place, or None."""
+        end = time.time() + timeout
+        while True:
+            f = self.shot()
+            hit = self.find(f, "bb_attack_button")
+            if hit or time.time() > end:
+                return hit
+            if not (self.close_popup(f) or self.event_chest(f) or self.hero_journey(f)):
+                self.sleep(0.8)
+
+    def bb_surrender(self):
+        """Elixir Farm: straight after the one troop - Surrender (End Battle once a star is in), then its Okay."""
+        ok = None
+        for _ in range(3):  # a tap can land while the troop is still being placed: tap again
+            f = self.shot()
+            k = f.shape[1] / 1920
+            self.tap(self.find(f, "surrender_button") or (int(137 * k), int(750 * k)), 1.0)
+            ok = self.wait_for("surrender_confirm_button", 3)
+            if ok:
+                break
+        if not ok:
+            return self.log("Builder Base: the Surrender dialog didn't show - finishing the battle normally.", "warn")
+        self.tap(ok, 2.0)
+        self.log("Builder Base: 1 troop placed, surrendered.", "ok")
 
     def bb_deploy(self, cards):
         a, b = (390, 380), (260, 600)  # fallback at the map edge, clear of the Boost buttons
@@ -2741,7 +3973,7 @@ class Bot:
         self.bb_collect()
         self.bb_clock_boost()  # first, while the arrival view shows the whole base (its bubble is on the tower)
         self.bb_session(name, upgrades=True)
-        self.take_boat("home")  # the boat view also shows the Elixir Cart: collect it (new defense rewards) first
+        self.take_boat("home")  # collects again first: the session's attacks filled the Elixir Cart
         return True
 
     def bb_session(self, name, upgrades=True):
@@ -2813,15 +4045,14 @@ class Bot:
                 break
             if self.bb_bonus(name):
                 last = None  # the counter restarts after a bonus: that's not a 'rolled over without one'
-            f = self.shot()
-            if not self.find(f, "bb_attack_button"):  # still in a battle / its end screen: never press Back here
+            if not self.bb_home(3):  # still in a battle / its end screen: never press Back here
                 done = self.wait_for("bb_return_home", 240, poll=3)
                 if done:
                     self.tap(done, 3.0)
-                if not self.wait_for("bb_attack_button", 15):
+                if not self.bb_home():
                     self.log("Builder Base: not back on the village - stopping the attacks.", "warn")
                     break
-                f = self.shot()
+            f = self.shot()
             st = self.bb_stars(f)
             if not st:  # the counter disappears from the Attack button once today's bonuses are all used
                 if name != "?":
@@ -2863,8 +4094,41 @@ class Bot:
         row = self.loot.setdefault(name, [0, 0, 0, 0])
         row[0], row[1], row[3] = row[0] + gain[0], row[1] + gain[1], row[3] + n - pre[2]
         self.emit("loot", {a: list(r) for a, r in self.loot.items()})
+        self.add_lifetime(bgold=gain[0], belixir=gain[1], bb_attacks=n - pre[2])
         if any(gain):
             self.log(f"{name}: +{gain[0]:,} Builder Gold, +{gain[1]:,} Builder Elixir")
+
+    def bb_walls(self, name):
+        """'BB walls': upgrade Builder Base walls whenever Builder Gold (or Builder Elixir, for walls that take it)
+        pays for one; otherwise attack a round to farm more. Stops once every wall is max."""
+        f = self.shot()
+        store = self.read_storage(f, village="builder")
+        bought = False
+        if self.free_slots(f, "bb_builder") == 0:
+            self.log("BB walls: every Builder Base builder is busy (walls need a free one) - farming a round.")
+        else:
+            for cur in ("gold", "elixir"):
+                bal = store.get(cur)
+                if not bal or time.time() < self._bank_backoff.get("bb_" + cur, 0):
+                    continue
+                if self.buy_wall(cur, bal, "bb_builder"):  # counts + logs it
+                    bought = True
+                    store = self.read_storage(self.shot(), village="builder")
+                elif getattr(self, "_no_wall_rows", False):
+                    self.log("BB walls: no walls left to upgrade on the Builder Base - stopping.", "ok")
+                    self.stop_evt.set()
+                    raise Abort()
+                else:  # can't afford one in this resource (or its walls don't take it): farm, look again later
+                    self._bank_backoff["bb_" + cur] = time.time() + (600 if cur == "gold" else 3600)
+        if bought:
+            return  # look again: there may be enough for more
+        for _ in range(5):
+            self.bb_bonus(name)
+            if not self.bb_home(20):
+                return
+            self.bb_attack()
+        self._bank_backoff.pop("bb_gold", None)  # new loot: try again
+        self.bb_collect()
 
     def bb_only(self):
         """'Builder Base only' modes: stay on the Builder Base.
@@ -2879,12 +4143,17 @@ class Bot:
         self.bb_bonus(name)
         self.bb_collect()
         self.bb_clock_boost()
-        if self.mode == "bb_loot":  # loot only: a plain loop on this account - attack, attack, attack; claim the
-            for _ in range(10):     # Elixir Cart every 10 attacks. No Star Bonus counting, upgrades or switching.
+        if self.mode == "bb_walls":
+            return self.bb_walls(name)
+        if self.mode in ("bb_loot", "bb_elixir"):  # a plain loop on this account - attack, attack, attack; claim
+            n = self.stats["attacks"]  # the Elixir Cart every 10 attacks. No Star Bonus counting, upgrades or
+            for _ in range(30):  # switching. (Tries that hit the game's attack cooldown don't count.)
+                if self.stats["attacks"] - n >= 10:
+                    break
                 self.bb_bonus(name)  # a Star Bonus popup can still show up: collect it and carry on
-                if not self.find(self.shot(), "bb_attack_button") and not self.wait_for("bb_attack_button", 20):
+                if not self.bb_home(20):
                     return  # not back on the village: the main loop sorts the screen out
-                self.bb_attack()
+                self.bb_attack(quick=self.mode == "bb_elixir")  # Elixir Farm: troops down, raid ended early
             return  # next round: collect (the cart) + boost, then 10 more
         self.bb_session(name, upgrades=True)
         if not self.bb_done_today(name):
@@ -2895,7 +4164,7 @@ class Bot:
         # farm in short rounds, checking the upgrades after each: buys the plan's next target the moment it's
         # affordable (or anything, with no plan)
         for _ in range(5):
-            if not self.find(self.shot(), "bb_attack_button") and not self.wait_for("bb_attack_button", 20):
+            if not self.bb_home(20):
                 return  # not back on the village: the main loop sorts the screen out
             self.bb_attack()
         self.bb_collect()  # the Elixir Cart (and collectors)
@@ -2908,16 +4177,20 @@ class Bot:
             self.switch_account()
 
     def reload_if_disconnected(self, frame):
-        """'Anyone there? You have been disconnected due to inactivity' -> RELOAD GAME, then wait for it to load."""
-        if not self.cfg.get("auto_reload_inactivity", True):
-            return False
-        hit = (self.find(frame, "inactivity_reload_button") or self.find(frame, "reload_game")
-               or self.find(frame, "inactivity_dialog"))
-        if not hit:
-            return False
-        self.log("Disconnected for inactivity - reloading the game.", "warn")
-        self.tap(hit, 2.0)
-        self._launched_at = time.time()  # loading screens next: don't count them as stuck
+        """'Anyone there? You have been disconnected due to inactivity' -> RELOAD GAME, then wait for it to load.
+        Open on another device: on_other_device waits first."""
+        if self.find(frame, "other_device_text"):
+            self.on_other_device(frame, None)
+        else:
+            if not self.cfg.get("auto_reload_inactivity", True):
+                return False
+            hit = (self.find(frame, "inactivity_reload_button") or self.find(frame, "reload_game")
+                   or self.find(frame, "inactivity_dialog"))
+            if not hit:
+                return False
+            self.log("Disconnected for inactivity - reloading the game.", "warn")
+            self.tap(hit, 2.0)
+            self._launched_at = time.time()  # loading screens next: don't count them as stuck
         for _ in range(30):
             if self.at_village(self.shot()):
                 break
@@ -2926,128 +4199,38 @@ class Bot:
 
     def storage_total(self, frame):
         """Gold + elixir + dark elixir, for checking an upgrade really took the resources."""
-        regions = {"bank_dark_region": (1560, 225, 1830, 300), **self.cfg["ocr_regions"]}  # default: 1920x1080 bar
+        regions = {**NEW_UI_REGIONS, **self.cfg["ocr_regions"]}
         vals = [white_number(frame, regions[r]) for r in
                 ("bank_gold_region", "bank_elixir_region", "bank_dark_region") if r in regions]
         return None if not vals or None in vals else vals
 
     def back_to_village(self, icon=None):
         """Close windows/lists/dialogs until the plain village shows. Back closes game windows and
-        cancels dialogs; a dropdown list is closed by tapping its icon."""
+        cancels dialogs; the upgrade panel (Back doesn't close it) by its X."""
         for _ in range(6):
             f = self.shot()
             if self.reload_if_disconnected(f):
                 continue
             if self.find(f, "treasure_chest") or self.find(f, "continue_button"):
                 return  # Hidden Treasure popup: the main loop's handlers open it, Back could skip the reward
-            if (self.find(f, "wall_okay_button") or self.find(f, "lab_picker_title")
+            if panel_box(f):  # the upgrade panel, nothing over it
+                self.tap(("list", "builder"), 0)
+            elif (self.find(f, "wall_okay_button") or self.find(f, "lab_picker_title")
                     or not self.at_village(f)):  # dialogs / game windows (they hide Attack)
                 self.adb.back()
-            elif panel_box(f) and icon:  # a dropdown list leaves Attack visible; its icon closes it
-                self.adb.tap(*icon)
             else:
                 return
             self.sleep(0.9)
 
-    def scroll_panel(self, box):
+    def scroll_panel(self, box, up=False):
         x0, x1, y0, y1 = box
         cx = (x0 + x1) // 2
-        self.adb.swipe(cx, y1 - 90, cx, max(y0 + 90, y1 - 90 - 380), self.cfg["bank_scroll_duration_ms"])
+        a, b = y1 - 90, max(y0 + 90, y1 - 90 - 540)
+        self.adb.swipe(cx, *((b, cx, a) if up else (a, cx, b)), max(900, self.cfg["bank_scroll_duration_ms"]))
         self.sleep(self.cfg["bank_scroll_delay"])
 
-    def upgrade_from_list(self, kind, wall_only=False):
-        """Open a builder or lab list, then confirm only a row whose green resource button matches its listed price.
-        BB wall-only scans select an affordable wall row; the home village continues to use its dedicated wall path.
-        Busy builders/lab just produce a gem prompt, which is backed out of - so the attempt is the check."""
-        frame = self.shot()
-        icon = top_bar(frame, kind)[0]
-        before = self.storage_total(frame)
-        free_before = self.free_slots(frame, kind)
-        if not panel_box(frame):
-            self.tap(icon, 1.3)
-        self.sleep(0.5)  # let the list finish sliding open before reading its 'Available!' rows
-        normal, goblin = available_slots(self.shot())
-        # Only refuse when the top bar agrees (goblin face / 0 free): one read of a still-moving list isn't enough.
-        if kind.startswith("bb_") and free_before:
-            normal = free_before  # the Builder Base list has no 'Available!' rows: trust the top bar counter
-        if normal == 0 and not free_before and not wall_only:  # nothing free, or only the goblin (it costs gems)
-            self._busy_until[kind] = self._upgrade_backoff[kind] = time.time() + 1800
-            self.back_to_village(icon)
-            return self.log(f"{KIND_NAMES[kind]}: " + ("only the goblin is free (costs gems) - not using it"
-                                                   if goblin else "no free slot") + ". Checking again in 30 min.")
-        if kind == "builder":
-            self._saving_home = None
-        seen = self.read_list()  # the whole list first: the discount and levels are worked out from all of it
-        if wall_only:
-            walls = [r for r in seen if is_wall(r[0])]
-            self._bb_wall_found = bool(walls)
-            if not walls:
-                self.back_to_village(icon)
-                self.log("Builder Base walls: none remain - resuming normal Builder Base upgrades.", "ok")
-                return
-            seen = walls
-            if not free_before:
-                self.back_to_village(icon)
-                self.log("Builder Base walls remain, but no Builder is free yet.")
-                return
-            plan, levels = {}, {}
-        else:
-            plan, levels = self.plan_positions(kind, seen)
-        other = None  # saving up for the plan's next target: the resource it does NOT need (spare builders use it)
-        if plan:  # this account has a plan: stick to it - the next target in order, or wait (keep farming) for it
-            i = min(plan.values())
-            rows = [(nm, p, ok) for nm, p, ok in seen if plan.get((nm, p)) == i]
-            buy = [r for r in rows if r[2]]
-            it = self.plan_items(kind)[i]
-            res = wiki_data()[it["key"]]["levels"][0]["res"]
-            other = None
-            if not buy and kind == "bb_builder":
-                self._bb_saving = res  # the Star Lab won't spend it meanwhile
-                if (free_before or 0) >= 2:  # a builder to spare (one stays free for the target): spend the
-                    other = res              # other resource instead of letting it sit at max
-            if not buy and other is None:
-                self._upgrade_backoff[kind] = time.time() + 900
-                if kind == "builder":  # farm home until it's bought - the Builder Base waits, the list stays shut
-                    self._saving_home = (self._last_name, min(p for _, p, _ in rows),
-                                         wiki_data()[it["key"]]["levels"][0]["res"], time.time() + 3600)
-                self.back_to_village(icon)
-                return self.log(f"{KIND_NAMES[kind]}: next in the plan is {wiki_data()[it['key']]['name']} -> "
-                                f"{it['to']} ({min(p for _, p, _ in rows):,}) - farming until it's affordable"
-                                + (" (Builder Base visits wait till then)." if kind == "builder" else "."))
-        best = None
-        for nm, price, ok in seen:
-            skip = (is_wall(nm) and not wall_only) or (  # walls: the dedicated path; TH: optional no-rush
-                self.cfg.get("skip_town_hall", True) and re.search(r"t[o0]wn\s*ha", nm.lower()))
-            if skip or not ok or levels.get((nm, price)) == 0 or nm.lower().startswith("new "):
-                continue  # 'New ...' rows build a new one: that's placing it from the shop, not an upgrade
-            if kind.endswith("builder") and not (wall_only and is_wall(nm)) \
-                    and wiki_key(nm, "builder" if kind.startswith("bb_") else "home") is None \
-                    and norm_name(nm) not in NO_WIKI:
-                continue  # event Crafting Station defenses (Hot Candle, Cake-A-Pult...): a 3-way stat window
-            if plan and other is not None:  # saving up: only things paid in the other resource
-                k = wiki_key(nm, "builder")
-                if not k or wiki_data()[k]["levels"][0]["res"] == other:
-                    continue
-            elif plan and plan.get((nm, price)) != min(plan.values()):
-                continue
-            bb = next((i for i, r in enumerate(BB_DEFAULT_ROWS) if name_match(nm, r["name"])), 99) \
-                if kind == "bb_builder" else 99
-            rank = (plan.get((nm, price), 10 ** 6), bb, -price)  # 1) your plan 2) key BB buildings 3) priciest
-            if not best or rank < best[3]:
-                best = (nm, price, 0, rank)
-        if not best:
-            self._upgrade_backoff[kind] = time.time() + 1200
-            self.back_to_village(icon)
-            return self.log(f"{KIND_NAMES[kind]}: nothing affordable right now - checking again in 20 min.")
-        nm, price = best[:2]
-        r = best[3][1:]
-        lv = levels.get((nm, price))
-        self.log(f"{KIND_NAMES[kind]}: choosing '{nm}'" + (f" (level {lv} -> {lv + 1})" if lv is not None else "")
-                 + f" for {price:,} - "
-                 + (f"#{best[3][0] + 1} in your upgrade plan." if best[3][0] < 10 ** 6
-                    else "a key Builder Base building first (hall, heroes, barracks, labs, clock)." if r[0] < 99
-                    else "the most expensive one you can afford."))
-        self._started = (kind, nm, price, lv)
+    def find_list_row(self, icon, nm, price):
+        """Re-open the builder / lab list and find this affordable row: where to tap it, or None."""
         self.tap(icon, 1.0)  # close + reopen = back at the top, then page down until it's on screen
         self.tap(icon, 1.3)  # (scrolling never lands in the same place twice, so search, don't count)
         match, prev = [], None
@@ -3062,9 +4245,7 @@ class Bot:
             prev = rows
             self.scroll_panel(box)
         if not match:
-            self._upgrade_backoff[kind] = time.time() + 600
-            self.back_to_village(icon)
-            return self.log(f"{KIND_NAMES[kind]}: lost '{nm}' after re-opening the list - will retry.", "warn")
+            return None
         for _ in range(6):  # the list glides on after a swipe: tap only once two reads agree where the row is
             self.sleep(0.4)
             again = [r for r in list_rows(self.shot()) if r[1] == price and r[2] and name_match(r[0], nm)]
@@ -3072,9 +4253,93 @@ class Bot:
                 match = again
                 break
             match = again or match
-        self.tap(match[0][3], 1.6)
+        return match[0][3]
+
+    def upgrade_from_list(self, kind, wall_only=False):
+        """Open a builder or lab list, then confirm only a row whose green resource button matches its listed price.
+        BB wall-only scans select an affordable wall row; the home village continues to use its dedicated wall path.
+        Busy builders/lab just produce a gem prompt, which is backed out of - so the attempt is the check."""
+        frame = self.shot()
+        icon = top_bar(frame, kind)[0]
+        before = self.storage_total(frame)
+        free_before = self.free_slots(frame, kind)
+        if not panel_box(frame):
+            self.tap(icon, 1.3)
+        self.sleep(0.5)  # let the list finish sliding open before reading its 'Available!' rows
+        normal, goblin = available_slots(self.shot(), kind)
+        # Only refuse when the top bar agrees (goblin face / 0 free): one read of a still-moving list isn't enough.
+        if kind.startswith("bb_") and free_before:
+            normal = free_before  # the Builder Base list has no 'Available!' rows: trust the top bar counter
+        if normal == 0 and not free_before and not wall_only:  # nothing free, or only the goblin (it costs gems)
+            self._busy_until[kind] = self._upgrade_backoff[kind] = time.time() + 1800
+            self.back_to_village(icon)
+            return self.log(f"{KIND_NAMES[kind]}: " + ("only the goblin is free (costs gems) - not using it"
+                                                   if goblin else "no free slot") + ". Checking again in 30 min.")
+        if kind == "builder":
+            self._saving_home = None
+        self._maxed = False
+        seen = self.read_list()  # the whole list first: the discount and levels are worked out from all of it
+        if wall_only:
+            walls = [r for r in seen if is_wall(r[0])]
+            self._bb_wall_found = bool(walls)
+            if not walls:
+                self.back_to_village(icon)
+                self.log("Builder Base walls: none remain - resuming normal Builder Base upgrades.", "ok")
+                return
+            seen = walls
+            if not free_before:
+                self.back_to_village(icon)
+                self.log("Builder Base walls remain, but no Builder is free yet.")
+                return
+            plan, levels = {}, {}
+        elif self._maxed:
+                self._upgrade_backoff[kind] = time.time() + 6 * 3600
+                self.back_to_village(icon)
+                return self.log(f"{KIND_NAMES[kind]}: All Upgrades Complete on this account - not looking again for 6 h.",
+                                "ok")
+        else:
+            plan, levels = self.plan_positions(kind, seen)
+        other = None  # saving up for the plan's next target: the resource it does NOT need (spare builders use it)
+        if plan:  # this account has a plan: stick to it - the next target in order, or wait (keep farming) for it
+            i = min(plan.values())
+            rows = [(nm, p, ok) for nm, p, ok in seen if plan.get((nm, p)) == i]
+            buy = [r for r in rows if r[2]]
+            it = self.plan_items(kind)[i]
+            res = wiki_data()[it["key"]]["levels"][0]["res"]
+            if not buy and kind == "bb_builder":
+                self._bb_saving = res  # the Star Lab won't spend it meanwhile
+                if (free_before or 0) >= 2:  # a builder to spare (one stays free for the target): spend the
+                    other = res              # other resource instead of letting it sit at max
+            if not buy and other is None:
+                self._upgrade_backoff[kind] = time.time() + 900
+                if kind == "builder":  # farm home until it's bought - the Builder Base waits, the list stays shut
+                    self._saving_home = (self._last_name, min(p for _, p, _ in rows), res, time.time() + 3600)
+                self.back_to_village(icon)
+                return self.log(f"{KIND_NAMES[kind]}: next in the plan is {wiki_data()[it['key']]['name']} -> "
+                                f"{it['to']} ({min(p for _, p, _ in rows):,}) - farming until it's affordable"
+                                + (" (Builder Base visits wait till then)." if kind == "builder" else "."))
+        best = pick_upgrade(kind, seen, plan, levels, other, wall_only, self.cfg.get("skip_town_hall", True))
+        if not best:
+            self._upgrade_backoff[kind] = time.time() + 1200
+            self.back_to_village(icon)
+            return self.log(f"{KIND_NAMES[kind]}: nothing affordable right now - checking again in 20 min.")
+        (nm, price), place, key = best
+        lv = levels.get((nm, price))
+        self.log(f"{KIND_NAMES[kind]}: choosing '{nm}'" + (f" (level {lv} -> {lv + 1})" if lv is not None else "")
+                 + f" for {price:,} - "
+                 + (f"#{place + 1} in your upgrade plan." if place < 10 ** 6
+                    else "a key Builder Base building first (hall, heroes, barracks, labs, clock)." if key < 99
+                    else "the most expensive one you can afford."))
+        self._started = (kind, nm, price, lv)
+        row = self.find_list_row(icon, nm, price)
+        if not row:
+            self._upgrade_backoff[kind] = time.time() + 600
+            self.back_to_village(icon)
+            return self.log(f"{KIND_NAMES[kind]}: lost '{nm}' after re-opening the list - will retry.", "warn")
+        self.tap(row, 1.6)
         if self.find(self.shot(), "guardians_title"):
-            f, k = self.shot(), self.shot().shape[1] / 1920
+            f = self.shot()
+            k = f.shape[1] / 1920
             btn = next(((int(cx * k), int(823 * k)) for cx in (432, 960, 1490)
                         if white_number(f, (int((cx - 130) * k), int(818 * k), int((cx + 95) * k), int(862 * k))) == price),
                        None)
@@ -3114,7 +4379,8 @@ class Bot:
             return self.log(f"{KIND_NAMES[kind]}: Confirm shows {shown}, list said {price:,} - not risking it.", "warn")
         self.tap(hit, 2.0)
         self.back_to_village(icon)  # also cancels any 'all builders busy - use gems?' prompt
-        for _ in range(3):  # the counters can lag (or a selected building's bar hides them) for a moment
+        for _ in range(8):  # the counters count down for a few seconds after an upgrade (or a selected building's
+            # bar hides them)
             frame = self.shot()
             after, free_after = self.storage_total(frame), self.free_slots(frame, kind)
             spent = (before and after and any(b - a >= price * 0.9 for b, a in zip(before, after))) or (
@@ -3130,12 +4396,15 @@ class Bot:
             self.plan_progress(*self._started)
         else:
             self._upgrade_backoff[kind] = time.time() + 1800
-            self.log(f"{KIND_NAMES[kind]}: '{nm}' didn't start (all {'builders' if kind == 'builder' else 'lab slots'} "
+            self.log(f"{KIND_NAMES[kind]}: '{nm}' didn't start (all {'builders' if kind.endswith('builder') else 'slots'} "
                      f"busy?) - checking again in 30 min.")
 
     # --- upgrade planner: per-account scans + targets ---
     def read_list(self):
         """Every row of the open builder / lab list, page by page: [(name, price, affordable)]."""
+        if self.v.find(self.shot(), "all_upgrades_complete", 0.75):
+            self._maxed = True  # 'All Upgrades Complete' instead of a list
+            return []
         seen, pages = {}, []
         for _ in range(8):
             frame = self.shot()
@@ -3153,14 +4422,14 @@ class Bot:
         return [(nm, p, ok) for (nm, p), ok in seen.items()]
 
     def plan_items(self, kind):
-        if kind.endswith("lab"):
+        if kind.endswith(("lab", "pets")):
             return []
         base = "builder" if kind.startswith("bb_") else "home"
         return ((self.cfg.get("plans") or {}).get(self._last_name or "?") or {}).get(base) or []
 
     def plan_positions(self, kind, seen):
         """Record this account's scan, then ({(name, price): position in its plan}, {(name, price): level})."""
-        if kind.endswith("lab"):
+        if kind.endswith(("lab", "pets")):
             return {}, {}
         base = "builder" if kind.startswith("bb_") else "home"
         sd = ((self.cfg.get("scans") or {}).get(self._last_name) or {}).get(base) or {}
@@ -3185,12 +4454,18 @@ class Bot:
 
     def record_scan(self, base, seen):
         """What this account can still upgrade, with levels worked out from the prices (discounts included)."""
-        f = infer_discount([(n, p) for n, p, _ in seen], base)
-        items, dup = [], {}
+        f = infer_discount([(n, p) for n, p, _ in seen if not is_wall(n)], base)
+        items, dup, walls = [], {}, []
         for nm, p, ok in seen:
+            if is_wall(nm) and base == "home":  # 'Wall x50': its price says its level - Walls mode needs no export
+                lv = level_for_price("home:wall", p, f)
+                if lv is not None and not any(w["level"] == lv for w in walls):
+                    walls.append({"key": "home:wall", "name": "Wall", "price": p, "ok": ok, "level": lv,
+                                  "count": count_of(nm), "upgrading": False})
+                continue
             k = wiki_key(nm, base)
             if is_wall(nm) or "supercharge" in nm.lower() or (k is None and norm_name(nm) not in NO_WIKI):
-                continue  # walls, Supercharges and event items (Cake-A-Pult...) aren't planned
+                continue  # Supercharges and event items (Cake-A-Pult...) aren't planned
             r = {"name": nm, "price": p, "ok": ok, "key": k, "count": count_of(nm),
                  "level": level_for_price(k, p, f) if k else None}
             same = dup.get((k or norm_name(nm), p))  # the same row read twice across pages ('Storaqe' / 'SGoraqe')
@@ -3214,6 +4489,13 @@ class Bot:
             return {"items": items, "discount": f, "hall": hall}
         scans = self.cfg.setdefault("scans", {}).setdefault(acc, {})
         old = scans.get(base) or {}
+        if old.get("source") == "export":  # the game's exact export is kept (the list can't see maxed things): just
+            if walls:                       # its walls brought up to date from the list
+                old["items"] = [r for r in old["items"] if r.get("key") != "home:wall"] + walls
+                save_config(self.cfg)
+                self.emit("scan", acc)
+            return old
+        items += walls
         has_row = any(r["key"] in ("home:town hall", "builder:builder hall") for r in items)
         if not has_row:  # estimated: a rushed base's pending upgrades need less than its real hall - and a hall
             hall = max([h for h in (hall, old.get("hall")) if h] or [None])  # never goes down; manual stays
@@ -3275,8 +4557,9 @@ class Bot:
         """'Cannon (Level 21)' shown under a selected building -> 21, else None."""
         return self.selected_label(frame)[1]
 
-    def selected_label(self, frame):
-        """'Cannon (Level 21)' shown under a selected building -> ('Cannon', 21); (None, None) if unreadable."""
+    def selected_label(self, frame, raw=False):
+        """'Cannon (Level 21)' shown under a selected building -> ('Cannon', 21); (None, None) if unreadable.
+        raw: the OCR text as read."""
         k = frame.shape[1] / 1920
         c = frame[int(640 * k):int(790 * k), int(360 * k):int(1560 * k)]
         hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
@@ -3285,7 +4568,9 @@ class Bot:
             t = pytesseract.image_to_string(cv2.copyMakeBorder(255 - m, 20, 20, 20, 20, cv2.BORDER_CONSTANT,
                                                                value=255), config="--psm 6", timeout=6)
         except Exception:
-            return None, None
+            return "" if raw else (None, None)
+        if raw:
+            return t
         hit = re.search(r"(?i)([A-Za-z0-9.'& -]*?)\s*\(?\s*l[e3]v[e3]l\s*([0-9]{1,3})", t)
         return (hit.group(1).strip() or None, int(hit.group(2))) if hit else (None, None)
 
@@ -3331,22 +4616,30 @@ class Bot:
         save_config(self.cfg)
         self.emit("scan", acc)
 
+    def read_clip(self):
+        """The emulator's own clipboard straight over ADB - no Windows clipboard, so it works while the PC is
+        locked; Windows' copy of it as the fallback."""
+        try:  # Android 9 IClipboard: 3 = getPrimaryClip(pkg, user)
+            got = parcel_json(self.adb.shell("service call clipboard 3 s16 com.android.shell i32 0", timeout=30))
+        except Exception:
+            got = ""
+        return got or (read_clipboard() if clipboard_usable() else "")
+
     def export_village(self):
         """Settings > More Settings > Data Export 'Copy': the game's own JSON with every level, both villages.
         Read back from the host clipboard (PowerShell on Windows, pbpaste on macOS). None if a step failed."""
         self.back_to_village()
-        f = self.shot()
-        k = f.shape[1] / 1920
-        self.tap(self.find(f, "settings_cog_button") or (int(1842 * k), int(765 * k)), 0.6)
+        k = self.shot().shape[1] / 1920
+        self.open_settings(0.6)
         # strict matches only: a looser one takes look-alike green buttons (Credits, Change Name...)
         more = None
         for _ in range(6):
             sf = self.shot()
             more = self.v.find(sf, "more_settings_button", 0.9)
             if more:
-                n = settings_name(sf)  # the name, big and clean, beside the avatar - snapped to names already seen
-                near = n and difflib.get_close_matches(n.lower(), [x.lower() for x in self._names], 1, 0.75)
-                self._settings_name = next((x for x in self._names if near and x.lower() == near[0]), n)
+                n = settings_name(sf)  # the name, big and clean, beside the avatar: trusted as read (only the
+                self._settings_name = next((x for x in self._names if n and x.lower() == n.lower()), n)  # case
+                # follows a known name) - it's what corrects a slipped top-left read ('GecCol' -> 'GeoCol')
                 break
             self.sleep(0.5)
         data, hit = None, None
@@ -3368,18 +4661,23 @@ class Bot:
                 y = settings_drag_start(f) or int(880 * k)
                 self.adb.swipe(int(500 * k), y, int(500 * k), max(int(160 * k), y - int(650 * k)), 700)
                 self.sleep(0.8)
-            if hit:
-                self.tap((hit[0] + int(398 * k), hit[1]), 1.0)  # the green Copy button at the row's right
+            before = self.read_clip() if hit else ""  # only a NEW export counts - never another account's old one
+            for attempt in range(2) if hit else ():  # a 2nd Copy if the clipboard didn't get it (slow to sync)
+                self.sleep(0.6)  # the page glides on after a drag: tap where the row has settled
+                hit = self.v.find(self.shot(), "export_copy_row", 0.9) or hit
+                self.tap((hit[0] + int(416 * k), hit[1]), 1.0)  # the green Copy button at the row's right
                 for _ in range(10):  # BlueStacks Air may take longer to sync Android's clipboard to macOS
                     try:
-                        raw = read_clipboard()
-                        d = json.loads(raw)
+                        raw = self.read_clip()
+                        d = json.loads(raw) if raw != before else {}
                         if d.get("tag") and d.get("buildings") and abs(time.time() - d.get("timestamp", 0)) < 900:
                             data = d
                             break
                     except (ValueError, AttributeError, TypeError):
                         pass
                     self.sleep(1.0)
+                if data:
+                    break
         if not data:  # which step: for the debug report
             cv2.imwrite(os.path.join(BASE_DIR, "debug_export.png"), self.shot())
             log_file.info("export failed: " + ("no More Settings button" if not more else "no Copy row found"
@@ -3398,8 +4696,21 @@ class Bot:
         tags = self.cfg.setdefault("account_tags", {})
         # 1) a tag seen before  2) the top-left name  3) the Settings window's name  4) the tag itself - a scan
         # never fails just because a name couldn't be read (a fancy name / font / layout on another PC)
-        acc = (tags.get(data["tag"]) or (self._last_name if self._last_name not in (None, "?") else None)
-               or getattr(self, "_settings_name", None) or data["tag"])
+        clean = getattr(self, "_settings_name", None)  # the Settings window's big, clean name
+        if clean:  # snap to a known account ('GeoCol2d' -> 'GeoCol2'): same number, close letters
+            near = difflib.get_close_matches(clean, [n for n in self._names if re.sub(r"\D", "", n)
+                                                     == re.sub(r"\D", "", clean)], 1, 0.75)
+            clean = near[0] if near else clean
+        last = self._last_name if self._last_name not in (None, "?") else None
+        known = {*tags.values(), *(k.split(" (")[0] for k in self.cfg.get("scans") or {}),
+                 *(a["sc"] for a in self.cfg.get("sc_accounts") or [])}
+        if not tags.get(data["tag"]) and clean and last and clean != last and last not in known \
+                and self.same_game_name(clean, last):
+            if last in self._names:  # first time this account is seen: the top-left read slipped ('GecCol' for
+                self._names.remove(last)  # 'GeoCol') - file it under the clean name, and snap future reads to it
+            self._names.append(clean)
+            last = clean
+        acc = tags.get(data["tag"]) or last or clean or data["tag"]
         bases = export_items(data)
         if data["tag"] not in tags and acc in tags.values():
             # a new tag under a name another account already has (two accounts called 'GeoCol2'): never file it
@@ -3429,7 +4740,7 @@ class Bot:
 
     def maybe_rescan(self, kind, hours=6):
         """Builders all busy: read the list anyway if this account's planner scan is missing or old. True if it did."""
-        if kind.endswith("lab") or not self._last_name or self._last_name == "?":
+        if kind.endswith(("lab", "pets")) or not self._last_name or self._last_name == "?":
             return False
         if time.time() < self._scan_retry.get(kind, 0):
             return False  # don't keep reopening More Settings if both export and the list reader fail
@@ -3439,8 +4750,10 @@ class Bot:
             age = time.time() - time.mktime(time.strptime(sd["time"], "%Y-%m-%d %H:%M"))
         except (KeyError, ValueError):
             age = 10 ** 9
-        if age < hours * 3600:
-            return False
+        tried = self._rescan_tried.get((self._last_name, base), 0)
+        if age < hours * 3600 or time.time() - tried < 3600:  # a scan that saved nothing (export blocked, nothing
+            return False                                       # left to list): don't retry it every loop
+        self._rescan_tried[(self._last_name, base)] = time.time()
         if self.scan_export():
             self._scan_retry.pop(kind, None)
             return True
@@ -3500,9 +4813,6 @@ class Bot:
         green button in the bottom part of the screen. Either way the caller only taps it if the price equals the
         list price, so a gem button can never be pressed."""
         f = self.shot()
-        if not kind.startswith("bb_"):
-            hit = self.find(f, "confirm_wall_upgrade_button")
-            return (hit, confirm_price(f, hit)) if hit else (None, None)
         H = f.shape[0]
         hsv = cv2.cvtColor(f[int(H * 0.6):], cv2.COLOR_BGR2HSV)
         m = ((hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 75) & (hsv[:, :, 1] > 150) & (hsv[:, :, 2] > 150)).astype(np.uint8)
@@ -3513,10 +4823,13 @@ class Bot:
         x, y, w, h = st[max(big, key=lambda i: st[i, 4]), :4]
         y += int(H * 0.6)
         # from the very edge: a 7-digit price starts right at it (x + 10 cut '4 400 000' to '400 000')
-        return (x + w // 2, y + h // 2), white_number(f, (x, y + 10, x + int(w * 0.72), y + h - 10))
+        return (x + w // 2, y + h // 2), button_price(f, (x, y + 10, x + int(w * 0.72), y + h - 10))
 
     def free_slots(self, frame, kind):
-        """Normal builders / lab slots free. A goblin icon means only the (gem-costing) goblin is free = 0."""
+        """Normal builders / lab slots free. A goblin icon means only the (gem-costing) goblin is free = 0.
+        Pets have no counter on the village (None: the panel's tab is read once it's open)."""
+        if kind not in TOP_BAR:
+            return None
         if goblin_icon(frame, kind):
             return 0
         c = read_counter(frame, top_bar(frame, kind)[1])
@@ -3535,7 +4848,13 @@ class Bot:
 
     def list_accounts(self, frame):
         """Rows of the Supercell ID panel on screen: [{'sc': Supercell ID name, 'game': in-game name (rough OCR),
-        'th': Town Hall, 'xy': where to tap}] - a row is the bold name with a 'Town Hall: N' line under it."""
+        'th': Town Hall, 'xy': where to tap}]. Each account is a white card (avatar, name, in-game name,
+        'Town Hall: N'): the cards are found by their edges and each card's lines read on their own - whole
+        names, spaces and all ('Main Acc' / 'Main Alt' stay two accounts)."""
+        rows = self.account_cards(frame)
+        if rows is not None:
+            return rows
+        # not the card layout (an older / different panel): the word search below
         x0 = frame.shape[1] * 2 // 3
         try:
             d = pytesseract.image_to_data(cv2.cvtColor(frame[:, x0:], cv2.COLOR_BGR2GRAY), config="--psm 11",
@@ -3553,40 +4872,225 @@ class Bot:
             th = next((t for t, x, y in words if abs(y - ty) < 6 and 0 < x - tx < 160 and t.isdigit()), None)
             game = next((t for t, x, y in words if 15 < y - name[2] < 40 and 0 < x - name[1] < 140
                          and len(t) > 2), "")
-            rows.append({"sc": name[0], "game": game, "th": int(th) if th else None, "xy": (name[1], name[2])})
+            rows.append({"sc": name[0], "game": game, "th": (int(th) if int(th) <= 20 else int(th[1:] or 0) or None) if th else None,  # ':' -> '7': '718'
+                         "xy": (name[1], name[2])})
         return rows
 
-    def all_accounts(self):
-        """Every account on the Supercell ID panel, top to bottom, scrolling down for long lists (10+ accounts).
-        Returns (rows, the panel's last view)."""
-        seen, frame = {}, self.shot()
+    def account_cards(self, frame):
+        """The card reader for list_accounts(); None if no cards are found (then its word search is used).
+        Every account card has the small Clash of Clans logo before its in-game name, and nothing else on the
+        panel does (header, divider, 'Log in to Supercell ID'): each logo found = one account, and the card's
+        lines sit at fixed places around it - name above, in-game name beside it, Town Hall below."""
         k = frame.shape[1] / 1920
-        for _ in range(8):
-            new = [r for r in self.list_accounts(frame) if r["sc"] not in seen]
-            for r in new:
-                seen[r["sc"]] = r
-            if not new or self._list_end:
+        g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        H = g.shape[0]
+        t = self.v.template("coc_account_icon")
+        if t is None:
+            return None
+        icon = cv2.resize(cv2.imread(os.path.join(TEMPLATE_DIR, "coc_account_icon.png")), None, fx=k, fy=k)
+        x0, x1 = int(1400 * k), int(1560 * k)
+        res = cv2.matchTemplate(frame[:, x0:x1], icon, cv2.TM_CCOEFF_NORMED)
+        hits = []
+        while True:
+            _, v, _, loc = cv2.minMaxLoc(res)
+            if v < 0.75:
                 break
-            self.adb.swipe(int(1620 * k), int(960 * k), int(1620 * k), int(620 * k), 700)  # inside the panel
-            self.sleep(1.2)
-            frame = self.shot()
-        return list(seen.values())
+            hits.append((x0 + loc[0] + icon.shape[1] // 2, loc[1] + icon.shape[0] // 2))
+            res[max(0, loc[1] - int(40 * k)):loc[1] + int(40 * k), :] = -1  # one logo per card row
+        rows = []
+        for cx, cy in sorted(hits, key=lambda h: h[1]):
+            top = cy - int(61 * k)  # the card's top edge (measured: logo centre is 61 px below it)
+            if top < int(495 * k):  # its name line is under the panel's header: read whole on another screen
+                continue
+            line = lambda a, b, lx, cfg: (pytesseract.image_to_string(cv2.resize(
+                g[top + int(a * k):min(H, top + int(b * k)), int(lx * k):int(1790 * k)], None, fx=2, fy=2,
+                interpolation=cv2.INTER_CUBIC), config=cfg, timeout=5).strip() if top + int(b * k) <= H + 8 * k
+                else "")
+            try:
+                name = line(16, 54, 1458, "--psm 7")
+                game = line(46, 78, 1498, "--psm 7")
+                th = re.search(r"(\d{1,2})\s*$", line(76, 106, 1458, "--psm 7"))
+            except Exception:
+                continue
+            name = re.sub(r"\s+", " ", name).strip(" |_-.,'\"")
+            game = re.sub(r"\s+", " ", game).strip(" |_-.,'\"~*><")
+            if len(re.sub(r"\W", "", name)) < 2:  # emoji / another alphabet: unreadable, not a name
+                name = ""
+            av = cv2.resize(g[top + int(12 * k):top + int(70 * k), int(1365 * k):int(1450 * k)], (24, 16),
+                            interpolation=cv2.INTER_AREA).astype(np.float32)  # the avatar's top (always showing)
+            rows.append({"sc": name, "game": game, "th": int(th.group(1)) if th and int(th.group(1)) <= 20 else None,
+                         "xy": (int(1520 * k), top + int(35 * k)), "av": av})
+        # the end of the list: the 'OTHER IDS' divider - a wide grey gap (2+ cards' worth of no logo) right under
+        # the last logo, before the screen's bottom
+        col = g[:, int(1700 * k)].astype(int)
+        self._list_end = False
+        if hits:
+            last = max(h[1] for h in hits) + int(61 * k)  # roughly the last card's bottom edge
+            y = last
+            while y < H and col[y] >= 250:
+                y += 1
+            gap = y
+            while gap < H and col[gap] < 250:
+                gap += 1
+            self._list_end = gap < H and gap - y > 50 * k
+        return rows or None
+
+    @staticmethod
+    def same_card(a, b):
+        """Two account cards (read on different screens) are the same account: name + in-game name read alike
+        with exactly the same numbers ('Spenner1610' vs 'SPENCER1610' read alike, but their Town Halls / avatars
+        differ), the same Town Hall when both show it, and the same avatar."""
+        norm = lambda r: re.sub(r"\W", "", f"{r.get('sc') or r.get('name') or ''}{r.get('game') or ''}".lower())
+        x, y = norm(a), norm(b)
+        if re.sub(r"\D", "", x) != re.sub(r"\D", "", y) or difflib.SequenceMatcher(None, x, y).ratio() < 0.9:
+            return False
+        if a.get("th") and b.get("th") and a["th"] != b["th"]:
+            return False
+        if a.get("av") is not None and b.get("av") is not None and float(np.abs(a["av"] - b["av"]).mean()) > 30:
+            return False
+        return True
+
+    def walk_accounts(self, stop=None):
+        """Scroll the Supercell ID panel to the top, then down screen by screen until it stops moving: every
+        account once, in list order. Each card is recognised by what it IS (name, in-game name, Town Hall, avatar)
+        - nothing depends on how far a drag scrolled, which look-alike cards make impossible to measure reliably.
+        stop(row, index) -> True ends the walk with that row on screen ('xy' = where it is now)."""
+        frame = self.shot()
+        k = frame.shape[1] / 1920
+        panel = lambda f: cv2.cvtColor(f[int(500 * k):, int(1350 * k):int(1890 * k)], cv2.COLOR_BGR2GRAY)[::2, ::2]
+        for _ in range(8):  # from the very top: the panel can open where it was last scrolled to
+            for _ in range(4):
+                self.adb.swipe(int(1620 * k), int(600 * k), int(1620 * k), int(1000 * k), 300)
+            self.sleep(1.0)
+            f2 = self.shot()
+            if float(cv2.absdiff(panel(frame), panel(f2)).mean()) <= 1.0:
+                break  # 4 drags up didn't move it: the top
+            frame = f2
+        frame = f2
+        self._list_end = False
+        seen, screens = [], []
+        for _ in range(80):  # ~2 accounts per drag: room for 100+ (stops when the list stops moving)
+            screens.append(frame)
+            for r in self.list_accounts(frame):
+                old = next((s for s in seen if self.same_card(s, r)), None)
+                if old is not None:
+                    if old["th"] is None and r["th"] is not None:  # first seen cut off at the bottom
+                        old["th"] = r["th"]
+                    old["xy"] = r["xy"]
+                    continue
+                seen.append(r)
+                if stop and stop(r, len(seen) - 1):
+                    return seen
+            if self._list_end:  # the 'OTHER IDS' divider is on screen: that was the last account
+                break
+            # a short drag inside the panel (the next screen overlaps this one, so no card is skipped). If the
+            # list doesn't move, other speeds are tried before calling it the bottom: some PCs ignore slow drags
+            moved = False
+            for y1, y2, ms in ((960, 700, 900), (980, 700, 500), (980, 720, 250), (960, 720, 1400)):
+                self.adb.swipe(int(1620 * k), int(y1 * k), int(1620 * k), int(y2 * k), ms)
+                self.sleep(1.2)
+                f2 = self.shot()
+                if float(cv2.absdiff(panel(frame), panel(f2)).mean()) > 1.0:
+                    frame, moved = f2, True
+                    break
+            if not moved:  # nothing moves it: the bottom of the list
+                break
+        if stop is None:
+            self.log(f"Account list: {len(seen)} account(s) read over {len(screens)} screen(s)"
+                     + ("" if self._list_end else " (list end not seen)") + ".")
+            try:  # what the bot saw (the panel of each screen, side by side) - for a debug report
+                strip = np.hstack([f[:, int(1320 * k):] for f in screens[:10]])
+                cv2.imwrite(os.path.join(BASE_DIR, "debug_accounts.png"), cv2.resize(strip, None, fx=0.5, fy=0.5))
+            except Exception:
+                pass
+        return seen
+
+    @staticmethod
+    def label_accounts(rows):
+        """A unique name per account for the picker / logs: its Supercell ID name; when two read the same (or
+        can't be read), the in-game name and Town Hall are added, then a number."""
+        base = [r["sc"] or r["game"] or "Account" for r in rows]
+        out = []
+        for i, r in enumerate(rows):
+            lab = base[i]
+            if base.count(lab) > 1:
+                lab = f"{lab} ({r['game'] or '?'}" + (f", TH{r['th']}" if r["th"] else "") + ")"
+            n, cand = 2, lab
+            while cand in out:
+                cand, n = f"{lab} #{n}", n + 1
+            out.append(cand)
+        return out
+
+    def all_accounts(self):
+        """Every account on the Supercell ID panel, top to bottom (scrolling for long lists), each with a unique
+        'sc' label and its 'pos' on the list. Saved for the phone view's account picker."""
+        seen = self.walk_accounts()
+        for _ in range(2):  # nothing yet: the panel's cards load a moment after it opens - look again
+            if seen:
+                break
+            self.sleep(2.5)
+            seen = self.walk_accounts()
+        saved = self.cfg.get("sc_accounts") or []
+        labels, used = self.label_accounts(seen), set()
+        for i, r in enumerate(seen):
+            old = [a["sc"] for a in saved if self.same_card(r, {"sc": a.get("name", a["sc"]), "game": a.get("game"),
+                                                                "th": a.get("th")})]
+            lab = old[0] if len(old) == 1 and old[0] not in used else labels[i]
+            while lab in used:  # (never two accounts with one label)
+                lab += " #2"
+            used.add(lab)
+            r["name"], r["sc"], r["pos"] = r["sc"], lab, i
+        known = [{"sc": r["sc"], "name": r["name"], "game": r["game"], "th": r["th"], "pos": r["pos"]} for r in seen]
+        if known and not self._list_end:  # didn't get to the bottom: keep accounts saved before that weren't seen
+            norm = lambda s: re.sub(r"\W", "", (s or "").lower())
+            have = {norm(a["sc"]) for a in known}
+            known += [a for a in self.cfg.get("sc_accounts") or [] if norm(a.get("sc")) not in have]
+        if known and known != self.cfg.get("sc_accounts"):
+            self.cfg["sc_accounts"] = known
+            save_config(self.cfg)
+        self.emit("accounts", None)
+        return seen
 
     def tap_account(self, sc):
-        """Scroll the Supercell ID panel back to the top, then down until that account is on screen; tap it."""
-        f = self.shot()
-        k = f.shape[1] / 1920
-        if not any(r["sc"] == sc for r in self.list_accounts(f)):  # not on screen: back to the top first
-            for _ in range(4):
-                self.adb.swipe(int(1620 * k), int(600 * k), int(1620 * k), int(1000 * k), 400)
-            self.sleep(1.0)
-        for _ in range(8):
-            row = next((r for r in self.list_accounts(self.shot()) if r["sc"] == sc), None)
-            if row:
-                self.tap(row["xy"], 4.0)
+        """Tap an account on the Supercell ID panel: the card that is that saved account (name, in-game name,
+        Town Hall - see same_card), found by scrolling the list from the top."""
+        norm = lambda s: re.sub(r"\W", "", (s or "").lower())
+        saved = self.cfg.get("sc_accounts") or []
+        acc = next((a for a in saved if norm(a.get("sc")) == norm(sc)), None)
+        want = {"sc": (acc.get("name") if acc and acc.get("name") is not None else sc), "game": (acc or {}).get("game"),
+                "th": (acc or {}).get("th")}
+        if acc and not want["sc"] and not want["game"]:
+            want = None  # nothing readable to recognise it by: its place on the list
+        # accounts that look exactly like it and come before it on the list: skip that many matches
+        twins = sum(1 for a in saved[:saved.index(acc)] if want and self.same_card(
+            {"sc": a.get("name") if a.get("name") is not None else a["sc"], "game": a.get("game"), "th": a.get("th")},
+            want)) if acc else 0
+        if want is not None and not twins:
+            r = next((r for r in self.list_accounts(self.shot()) if self.same_card(r, want)), None)
+            if r:
+                self.tap(r["xy"], 4.0)
                 return True
-            self.adb.swipe(int(1620 * k), int(960 * k), int(1620 * k), int(620 * k), 700)
-            self.sleep(1.2)
+        hit, count = [], [0]
+
+        def at(r, i):
+            if want is None:
+                ok = i == acc.get("pos")
+            elif self.same_card(r, want):
+                count[0] += 1
+                ok = count[0] > twins
+            else:
+                ok = False
+            if ok:
+                hit.append(r)
+            return ok
+        self.walk_accounts(at)
+        if not hit:  # the cards may not have loaded yet when the panel opened: once more
+            self.sleep(2.5)
+            count[0] = 0
+            self.walk_accounts(at)
+        if hit:
+            self.tap(hit[0]["xy"], 4.0)
+            return True
         return False
 
     @staticmethod
@@ -3615,10 +5119,11 @@ class Bot:
             self.log(f"Two accounts are called '{name}': this one's planner data is now under '{key}'.", "ok")
         return key
 
-    def switch_account(self):
-        """Settings cog -> blue switch button -> tap the next account on the Supercell ID list."""
+    def switch_account(self, target=None, full_rotation=False, _try=0):
+        """Settings cog -> blue switch button -> tap the next account on the Supercell ID list (or `target`, a
+        Supercell ID name - picked on the phone view)."""
         # _switch_streak = accounts already left because they were busy; this one is busy too
-        if self._n_accounts and self._switch_streak + 1 >= self._n_accounts:
+        if not target and not full_rotation and self._n_accounts and self._switch_streak + 1 >= self._n_accounts:
             self._switch_streak = 0
             if self.cfg["stop_when_all_busy"]:
                 self.log("Every account's builders and lab are busy - nothing left to do, stopping.", "ok")
@@ -3627,12 +5132,7 @@ class Bot:
             self._rotate_pause_until = time.time() + 1800
             self.log("Every account's builders/lab are busy - farming here, checking again in 30 min.", "ok")
             return False
-        frame = self.shot()
-        k = frame.shape[1] / 1920
-        cog = self.find(frame, "settings_cog_button") or (int(1842 * k), int(765 * k))
-        self.tap(cog, 2.0)
-        sw = self.wait_for("switch_account_button", 5)
-        tag = settings_tag(self.shot()) if sw else None
+        opened, tag = self.open_account_list()
         sc_of = self.cfg.setdefault("sc_of_tag", {})
         if tag and getattr(self, "_cur_sc", None):
             if sc_of.get(tag) != self._cur_sc:
@@ -3640,17 +5140,25 @@ class Bot:
                 save_config(self.cfg)
         elif tag:
             self._cur_sc = next((sc for t, sc in sc_of.items() if same_tag(t, tag)), None)
-        if not sw:
-            return self.switch_fail("switch-account button not found")
-        self.tap(sw, 2.5)
-        if not self.wait_for("supercell_id_header", 6):
-            return self.switch_fail("Supercell ID list didn't open")
+        if not opened:
+            return self.switch_fail("couldn't open the Supercell ID list after 3 tries (screen: debug_switch.png)")
         rows = self.all_accounts()
-        wanted = {a.strip().lower() for a in self.cfg["accounts"].split(",") if a.strip()}
+        if target:
+            nm = lambda x: re.sub(r"\W", "", (x or "").lower())  # a re-read can change 'S' to 's'
+            idx = next((i for i, r in enumerate(rows) if nm(r["sc"]) == nm(target)), None)
+            if idx is None:
+                return self.switch_fail(f"{target} isn't on the Supercell ID list")
+            self._acc_idx, self._switch_streak = idx - 1, -1  # the pick below lands on it; a fresh rotation
+        wanted = {a.strip().lower() for a in self.cfg["accounts"].split(",") if a.strip()} if not target else None
         if wanted:
             rows = [r for r in rows if r["sc"].lower() in wanted]
+        picked = self.cfg.get("rotation_accounts")  # the dashboard / phone 'Accounts in rotation' picker
+        if picked is not None and not target:
+            on = {re.sub(r"\W", "", a.lower()) for a in picked}
+            rows = [r for r in rows if re.sub(r"\W", "", r["sc"].lower()) in on]
+        self._rot_labels = {r["sc"] for r in rows}
         self._n_accounts = len(rows)
-        if len(rows) < 2:
+        if len(rows) < 2 and not target:
             return self.switch_fail(f"need 2+ accounts to rotate, found {[r['sc'] for r in rows]}")
         # the one we're on: known exactly after a switch; at the start, the row whose in-game name (and Town Hall,
         # when two share a name) matches this account
@@ -3668,7 +5176,16 @@ class Bot:
             else:
                 cur = next((i for i, r in enumerate(rows) if self.same_game_name(r["game"], bare)
                             and (hall is None or r["th"] in (None, hall))), None)
-        self._acc_idx = ((cur if cur is not None else self._acc_idx) + 1) % len(rows)
+            same = [i for i, r in enumerate(rows) if self.same_game_name(r["game"], bare)]
+            if cur is None and len(same) == 1:  # only one account on the list has this in-game name: it's this one
+                cur = same[0]
+        if cur is None and not target:  # leaving an account that isn't in the rotation: not one of its busy ones
+            self._switch_streak = -1
+        self._acc_idx = ((cur if cur is not None and not target else self._acc_idx) + 1) % len(rows)
+        for _ in range(len(rows)):  # Fill & Switch: skip accounts already found full
+            if not full_rotation or rows[self._acc_idx]["sc"] not in getattr(self, "_full_done", set()):
+                break
+            self._acc_idx = (self._acc_idx + 1) % len(rows)
         row = rows[self._acc_idx]
         name = row["sc"]
         self.log(f"Switching account -> {name}", "ok")
@@ -3676,7 +5193,7 @@ class Bot:
         if not self.tap_account(name):
             return self.switch_fail(f"couldn't find {name} on the Supercell ID list")
         self._cur_sc = name
-        end, backs = time.time() + 75, 0
+        end, backs = time.time() + 120, 0  # a slow PC / big village can take a while to load
         while time.time() < end:
             f = self.shot()
             if self.at_village(f):  # home OR Builder Base: an account opens on whichever village it was left on
@@ -3692,14 +5209,41 @@ class Bot:
                     if self.account_name(self.shot()) != "?":
                         break
                     self.sleep(1.0)
+                # did it land on the account that was tapped? Its in-game name (top-left) must be the card's
+                # in-game name ('SPANNER1610' plays as 'Skopos'). A couple of reads: the name can still be animating
+                game = re.sub(r"\s+", "", row.get("game") or "")
+                read = self._last_name
+                for _ in range(2):
+                    if not read or len(game) < 3 or self.same_game_name(read.split(" (")[0], game):
+                        break
+                    self.sleep(1.5)
+                    self._last_name = None
+                    read = self.account_name(self.shot())
+                    read = None if read == "?" else read
+                if read and len(game) >= 3 and not self.same_game_name(read.split(" (")[0], game):
+                    if _try < 2:
+                        self.log(f"Account switch: wanted {name} (in-game '{row.get('game')}') but this is "
+                                 f"'{read}' - switching again.", "warn")
+                        return self.switch_account(target=name, _try=_try + 1)
+                    self.log(f"Account switch: still on '{read}', not {name} ('{row.get('game')}') after 3 tries.",
+                             "err")
+                else:
+                    self.log(f"Switched to {name}" + (f" (in-game name: {row.get('game')})" if game else "") + " ✓",
+                             "ok")
                 self._last_name = self._last_name or name
                 self._sc_key = self.account_key(row, rows, self._last_name)  # two accounts with one in-game name
                 if self._sc_key:
                     self._last_name = self._sc_key
                 self.emit("state", f"Home village ({self._last_name})")
+                self.emit("scan", self._last_name)  # the Walls card puts this account first
                 return True
-            if self.find(f, "wall_okay_button") or time.time() > end - 60 + 6 * (backs + 1):
-                self.adb.back()  # 'Welcome back' / news popups; Back never confirms anything
+            if self.tutorial(f) or self.hero_journey(f) or self.event_chest(f) or self.close_popup(f):
+                continue
+            if self.find(f, "wall_okay_button") or time.time() > end - 105 + 6 * (backs + 1):
+                if backs >= 2 and backs % 2 == 0 and self.groq_on("groq_supervisor"):
+                    self.groq_rescue(f)  # e.g. an event character's speech bubble: a tap moves it on, Back doesn't
+                else:
+                    self.adb.back()  # 'Welcome back' / news popups; Back never confirms anything
                 backs += 1
             self.sleep(2.0)
         return self.switch_fail(f"{name} didn't reach its village")
@@ -3711,10 +5255,32 @@ class Bot:
         return False
 
     def line(self):
-        """Drop line: deploy_point -> deploy_line_end (if captured), else just the one point."""
-        pts = self.cfg["fixed_points"]
-        a = pts["deploy_point"]
-        return a, pts.get("deploy_line_end") or a
+        """The troop drop line: its points (clicked in Setup), or the one spot."""
+        return fixed_path(self.cfg["fixed_points"], "deploy_line")
+
+    def line2(self):
+        """The optional second troop line (another side of the base): its points, or None."""
+        return fixed_path(self.cfg["fixed_points"], "deploy_line_2") or None
+
+    @staticmethod
+    def spread(path, k, n):
+        """k-th of n spots spread evenly along a drop line (both ends included). A single unit goes a third of the
+        way along, not halfway: the middle of a line drawn round a corner is that corner - often the top of the
+        screen, under the battle timer, where a tap places nothing."""
+        return path_point(path, k / (n - 1) if n > 1 else 0.35)
+
+    @staticmethod
+    def hero_spots(path, k=1.0):
+        """Spots to retry a hero that didn't go down: along the line, then 60 px further from the base (the
+        screen centre), kept off the HUD (timer, End Battle, troop bar)."""
+        spots, mx, my = [], 960 * k, 540 * k
+        for d in (0, 60 * k):
+            for fr in (0.3, 0.7):
+                x, y = path_point(path, fr)
+                n = max(1.0, ((x - mx) ** 2 + (y - my) ** 2) ** 0.5)
+                x, y = int(x + (x - mx) / n * d), int(y + (y - my) / n * d)
+                spots.append((min(max(x, int(300 * k)), int(1860 * k)), min(max(y, int(150 * k)), int(760 * k))))
+        return spots
 
     @staticmethod
     def along(a, b, k, n):
@@ -3726,19 +5292,39 @@ class Bot:
         """(pause between taps, pause after picking a card) for the chosen placing speed."""
         return DEPLOY_SPEEDS.get(self.cfg.get("deploy_speed"), DEPLOY_SPEEDS["Fastest"])
 
-    def drop(self, a, b, n, card):
-        """Deploy n of the selected unit as taps spread evenly along a->b. Never drags: a moving touch scrolls the
-        view instead of placing troops. Raw touch-device events can be accepted by the shell without the game
-        receiving them, so use Android's input command. With a single spot and hold-to-deploy, long-press is used."""
+    def taken(self, card, wait=4.0):
+        """After the battle's first drop: wait until that card's count goes down on the bar (the game is taking
+        input again). Taps sent before that were measured lost - a whole army's worth on a slow start."""
+        x, _, n = card
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            bar = troop_bar(self.shot())
+            c = min(bar, key=lambda c: abs(c[0] - x), default=None)
+            if c is None or abs(c[0] - x) > 20 or c[3] is None or c[3] < n:
+                break
+        tap_note(f"first drop showed after {time.time() - t0:.2f}s")
+        return True
+
+    def drop(self, path, n, card, retry=False):
+        """Deploy n of the selected unit as taps spread evenly along a drop line. Never drags: a moving touch
+        scrolls the view instead of placing troops. A single spot with hold-to-deploy: a still long-press.
+        retry: units the first go missed - slower taps, between the first go's spots (one may not allow troops)."""
         c = self.cfg
-        if a == b and c["hold_deploy"] and n >= 3 and card:
+        if retry:
+            pts = [path_point(path, (k + 0.5) / n if n > 1 else 0.7) for k in range(n)]
+            for i in range(0, n, 20):
+                self.adb.shell("; sleep 0.1; ".join(f"input tap {x} {y}" for x, y in pts[i:i + 20]),
+                               timeout=10 + 2 * len(pts[i:i + 20]))
+            return
+        a = path[0]
+        if len({tuple(q) for q in path}) == 1 and c["hold_deploy"] and n >= 3 and card:
             ms = min(n * c["hold_ms_per_troop"], 8000)
             for _ in range(3):
                 self.adb.swipe(a[0], a[1], a[0], a[1], ms)
                 if icon_empty(self.shot(), *card):
                     break
             return
-        pts = [self.along(a, b, k, n) for k in range(n)]
+        pts = [self.spread(path, k, n) for k in range(n)]
         gap = self.speed()[0]
         if fast_taps(self.adb, pts, gap):
             return
@@ -3747,35 +5333,118 @@ class Bot:
             chunk = pts[i:i + 20]
             self.adb.shell(f"; sleep {gap}; ".join(f"input tap {x} {y}" for x, y in chunk), timeout=10 + len(chunk))
 
-    def auto_deploy(self, a, b, cards=None):
+    def auto_deploy(self, path, cards=None):
         """Read this account's troop bar and deploy it: spells first (if enabled), then every troop card (all of
         it), then every hero / siege machine / pet (one tap each)."""
         cards = cards or troop_bar(self.shot())  # the deploy's debug read, when there was one
         troops = [cd for cd in cards if cd[2] == "troop" and cd[3]]
         spells = [cd for cd in cards if cd[2] == "spell" and cd[3]] if self.cfg["deploy_spells"] else []
         singles = [cd for cd in cards if cd[2] in ("hero", "single")]
-        if not troops and not singles:
+        if not troops and not singles and not spells:
             return False
-        fp = self.cfg["fixed_points"]
-        if fp.get("spell_point"):  # their own line, if set
-            sa, sb = fp["spell_point"], fp.get("spell_line_end") or fp["spell_point"]
-        else:  # else around the middle of the troop line
-            sa, sb = self.along(a, b, 1, 4), self.along(a, b, 2, 4)
+        # spells: their own line if set, else around the middle of the troop line
+        spl = fixed_path(self.cfg["fixed_points"], "spell_line") or [path_point(path, 0.33), path_point(path, 0.67)]
+        tap_note(f"bar: {[(x, kind, n) for x, _, kind, n in cards]}")
+        # after picking a card the game needs a moment to switch to it: a tap sooner goes to the previous (used-up)
+        # card. Measured: at 0.1 s the first tap of almost every card was lost - a hero (one tap) entirely
+        delay = max(self.speed()[1], 0.25)
+        started = []
+
+        def put(p, n, card, hold=True):  # card: (x, y, count) - hold: drop() may long-press it (one-line troops)
+            self.drop(p, n, card[:2] if hold else None)
+            self.sleep(0.1)  # a tap ~10 ms after the last one is dropped by the game (then a whole card is lost)
+            if not started:  # the first drop starts the battle: the game ignores input for up to ~4 s meanwhile
+                started.append(self.taken(card))
         for x, y, _, n in spells:  # spells FIRST, as taps spread along their line (a hold doesn't cast them)
-            self.tap((x, y), self.speed()[1])
-            self.drop(sa, sb, n, None)
-        delay = self.speed()[1]
-        for x, y, _, n in troops:  # every troop on the saved line - the camera pans to the same spot each battle
+            tap_note(f"spell card x={x} n={n}")
             self.tap((x, y), delay)
-            self.drop(a, b, n, (x, y))
-        for k, (x, y, _, _) in enumerate(singles):  # heroes / siege spread evenly along the same line
-            if not fast_taps(self.adb, [(x, y)]) or not fast_taps(self.adb, [self.along(a, b, k, len(singles))]):
+            put(spl, n, (x, y, n), hold=False)
+        lines = [path] + ([self.line2()] if self.line2() else [])  # a second line: half of each troop there
+        for x, y, _, n in troops:  # every troop on the saved line(s) - the camera pans to the same spot each battle
+            tap_note(f"troop card x={x} n={n}")
+            self.tap((x, y), delay)
+            if len(lines) == 1:
+                put(path, n, (x, y, n))
+                continue
+            first = (n + 1) // 2
+            for lp, m in zip(lines, (first, n - first)):
+                if m:  # (no hold-until-empty check: the card has to keep some for the other line)
+                    put(lp, m, (x, y, n), hold=False)
+        per = -(-len(singles) // len(lines))  # heroes / siege take turns between the lines, spread along each
+        for k, (x, y, _, _) in enumerate(singles):
+            spot = self.spread(lines[k % len(lines)], k // len(lines), per)
+            tap_note(f"hero/siege card x={x} -> {spot}")
+            if not fast_taps(self.adb, [(x, y)]) or not fast_taps(self.adb, [spot]):
                 self.tap((x, y), delay)
-                self.adb.tap(*self.along(a, b, k, len(singles)))
+                self.adb.tap(*spot)
             self.sleep(0.1)
+        # the bar again: anything still on it goes down - taps the game dropped, a spot on the line it doesn't
+        # allow, or cards that didn't fit on the screen (a big army's bar scrolls: dragged along to show the rest)
+        scrolled, tapped, reset, seen = False, [], False, []
+        # what each slot was at the first read: a card that reads as something else later is a misread (the siege
+        # card flips between hero / troop x1 / spell x1) - re-tapping a placed siege card opens it early
+        def same(cd):
+            c0 = min(cards, key=lambda c: abs(c[0] - cd[0]))
+            return scrolled or abs(c0[0] - cd[0]) > 20 or c0[2] == cd[2]
+        for _ in range(4):
+            self.sleep(0.8)
+            f = self.shot()
+            bar = troop_bar(f)
+            left = [cd for cd in bar if cd[3] and (cd[2] == "troop" or cd[2] == "spell" and self.cfg["deploy_spells"])]
+            # not one troop placed: the camera is zoomed in (drop line on the trees) - re-doing the same taps there
+            # took ~10 s a round for nothing. Zoom out + pan once; still nothing then = stop, don't burn 40 s
+            if troops and sum(cd[3] for cd in left if cd[2] == "troop") >= sum(cd[3] for cd in troops):
+                if reset:
+                    self.log("Still no troops placed after resetting the camera - giving up on this deploy "
+                             "(see debug_deploy.png).", "err")
+                    break
+                reset = True
+                self.log("No troops were placed (camera likely zoomed in) - zooming out and placing again.", "warn")
+                self.prep_view()
+                self.check_view()
+                f = self.shot()
+                bar = troop_bar(f)
+                left = [cd for cd in bar if cd[3] and (cd[2] == "troop" or cd[2] == "spell" and self.cfg["deploy_spells"])]
+            # a card with a health bar over it is a unit on the field (a hero, or a siege machine whose 'x8' is the
+            # troops inside it) - re-tapping it fires the ability / opens the siege. Seen once = placed: a hurt
+            # unit's bar turns yellow / red and stops reading as 'on the field'
+            seen += [cd[0] for cd in bar if card_deployed(f, cd[0])]
+            left = [cd for cd in left if same(cd) and all(abs(cd[0] - t) > 20 for t in seen)]
+            idle = [cd for cd in bar if cd[2] in ("hero", "single") and same(cd) and not card_deployed(f, cd[0])
+                    and all(abs(cd[0] - t) > 20 for t in tapped + seen)]  # once each (a Builder Base card has no bar)
+            tap_note(f"bar check: left={[(cd[0], cd[2], cd[3]) for cd in left]} idle={[cd[0] for cd in idle]}")
+            if left or idle:
+                self.log("Still on the bar after deploying: " + ", ".join(
+                    [f"{cd[2]} x{cd[3]}" for cd in left] + [cd[2] for cd in idle]) + " - placing them now.", "warn")
+            for i, (x, y, kind, n) in enumerate(left):
+                self.tap((x, y), max(delay, 0.2))
+                self.drop(spl if kind == "spell" else lines[i % len(lines)], n, (x, y), retry=True)
+            for x, y, kind, _ in idle:
+                tapped.append(x)
+                self.tap((x, y), max(delay, 0.2))
+                # the line's spot can be a building in this base (a tap there places nothing): other spots on the
+                # line, then pushed out away from the base, checked on screen until the hero is on the field
+                for spot in self.hero_spots(path, f.shape[1] / 1920):
+                    tap_note(f"hero retry x={x} -> {spot}")
+                    self.adb.tap(*spot)
+                    self.sleep(0.5)
+                    if card_deployed(self.shot(), x):
+                        break
+            full = bar and "empty" not in [cd[2] for cd in bar] and max(cd[0] for cd in bar) > f.shape[1] * 0.85
+            if not left and not idle:
+                if scrolled or not full:
+                    break
+                k = f.shape[1] / 1920  # every slot filled up to the edge: the bar scrolls - show its other end
+                self.adb.swipe(int(1750 * k), int(975 * k), int(250 * k), int(975 * k), 600)
+                scrolled = True
+        if scrolled:  # the hero cards moved with the bar: their abilities are tapped where they are now
+            f = self.shot()
+            self._ability_cards = [(x, y) for x, y, kind, _ in troop_bar(f) if kind == "hero" and card_deployed(f, x)]
         # tapping a deployed hero's card = its ability. Never the Clan Castle's: a siege machine's card would
         # break it open early
-        self._ability_cards = [(x, y) for x, y, kind, _ in singles if kind == "hero"]
+        if not scrolled:
+            self._ability_cards = [(x, y) for x, y, kind, _ in singles if kind == "hero"]
+        self._on_field = seen
         self.log(f"Auto-deployed {sum(cd[3] for cd in troops)} troops ({len(troops)} types), "
                  f"{len(singles)} heroes/siege" + (f", {len(spells)} spell types." if spells else "."))
         return True
@@ -3788,8 +5457,8 @@ class Bot:
             f = self.shot()
             if self.find(f, "wall_okay_button"):
                 self.adb.back()
-            elif self.find_wall_rows(f):
-                self.adb.tap(*top_bar(f, "builder")[0])
+            elif panel_box(f):
+                self.tap(("list", "builder"), 0)
             else:
                 return
             self.sleep(0.8)
@@ -3824,13 +5493,10 @@ class Bot:
             self.sleep(min(600, 60 * self.game_relaunches))
 
     def reconnect(self):
-        target = self.cfg["auto_connect_target"]
-        if target:
-            self.log(f"adb connect {target}: {self.adb.connect(target)}")
-        devs = self.adb.devices()
-        if devs and self.adb.device not in devs:
-            self.adb.device = target if target in devs else devs[0]
-            self.emit("devices", devs)
+        devs, notes = find_device(self.adb, self.cfg)
+        for n in notes:
+            self.log(n)
+        self.emit("devices", devs)
         return self.adb.ready()
 
     def emulator_crashed(self):
@@ -3880,7 +5546,7 @@ class Bot:
         conf = BS_CONF
         if getattr(self, "_res_fixed", False) or not self.emulator_restart_allowed() or not os.path.exists(conf):
             self.log(f"The emulator is {w}x{h} but must be 1920x1080: BlueStacks Settings > Display > "
-                     + ("1920x1080, DPI 240" if IS_WIN else "Landscape 1920x1080")
+                     + ("1920x1080" if IS_WIN else "Landscape 1920x1080") + ", DPI 240"
                      + ", then restart BlueStacks.", "err")
             self.sleep(60)
             return
@@ -3888,8 +5554,8 @@ class Bot:
         self.log(f"The emulator is {w}x{h} - setting BlueStacks to 1920x1080 and restarting it.", "warn")
 
         # BlueStacks Air keeps its panel config in portrait (1080x1920) and rotates it for landscape.
-        want = ({"fb_width": "1920", "fb_height": "1080", "dpi": "240"} if IS_WIN
-                else {"fb_width": "1080", "fb_height": "1920", "dpi": "320"})
+        want = ({"fb_width": "1920", "fb_height": "1080"} if IS_WIN else {"fb_width": "1080", "fb_height": "1920"})
+        want["dpi"] = "240"
         self.restart_emulator(while_closed=lambda: bs_conf_set(want))
 
     def restart_emulator(self, while_closed=None):
@@ -3948,11 +5614,11 @@ class Bot:
 
 
 # ---------------------------------------------------------------------------
-# Phone view: read-only web page (live screen + stats), shared through the Anywhere link
+# Phone view: web page (live screen, stats, controls, settings), shared through the Anywhere link
 # ---------------------------------------------------------------------------
 PHONE_PAGE = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#141414"><title>Loot Farmer</title><style>
-*{box-sizing:border-box}body{margin:0;background:#1c1c1c;color:#e6e6e6;font:15px system-ui,-apple-system,"Segoe UI",sans-serif}
+<meta name="theme-color" content="#121418"><title>Loot Farmer</title><style>
+*{box-sizing:border-box}body{margin:0;background:#121418;color:#e9e9ec;font:15px system-ui,-apple-system,"Segoe UI",sans-serif}
 .wrap{max-width:760px;margin:0 auto;padding:14px}
 header{display:flex;align-items:center;gap:10px;margin-bottom:12px}header img{height:42px}
 h1{font-size:19px;margin:0}.sub{color:#9a9a9a;font-size:12px}
@@ -3962,68 +5628,194 @@ white-space:nowrap;max-width:46%;overflow:hidden;text-overflow:ellipsis}
 #f{width:100%;border-radius:12px;background:#141414;min-height:140px;display:block}
 .row{display:grid;gap:8px;margin:10px 0}.r3{grid-template-columns:repeat(3,1fr)}.r2{grid-template-columns:repeat(2,1fr)}
 .r4{grid-template-columns:repeat(4,1fr)}
-.c{background:#2b2b2b;border-radius:12px;padding:10px;display:flex;align-items:center;gap:8px;min-width:0}
+.c{background:#1c1f26;border:1px solid #262a33;border-radius:14px;padding:10px;display:flex;align-items:center;gap:8px;min-width:0}
 .c img{height:28px;flex:none}.c .v{font-weight:700;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .c .l{color:#9a9a9a;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
 .s{flex-direction:column;align-items:flex-start;gap:2px;padding:8px 10px}.s .v{font-size:16px}
 .gold{color:#f5c542}.elixir{color:#d77bff}.dark{color:#b9a3ff}
 h2{font-size:12px;color:#9a9a9a;text-transform:uppercase;letter-spacing:.05em;margin:16px 2px 6px}
-.card{background:#2b2b2b;border-radius:12px;padding:10px 12px}
+.card{background:#1c1f26;border:1px solid #262a33;border-radius:14px;padding:10px 12px}
 .acc{display:flex;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid #353535;flex-wrap:wrap}.acc:last-child{border:0}
 .acc b{flex:1 1 100%;font-size:14px}.acc span{display:flex;align-items:center;gap:3px;font-weight:600;font-size:13px;margin-right:8px}
 .acc img{height:16px}
 .wall{padding:6px 0;border-bottom:1px solid #353535}.wall:last-child{border:0}.wall b{font-size:14px}
 .wall .n{color:#f5c542;font-weight:600;font-size:13px}.wall .ok{color:#4cc38a;font-weight:600;font-size:13px}
 .wall .m{color:#9a9a9a;font-size:12px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+.ctl select,.ctl button{font:inherit;font-size:14px;border:0;border-radius:10px;padding:10px 12px;background:#2a2f3a;color:#e9e9ec}
+.ctl select{flex:1 1 140px}.ctl #accq{flex:1 1 100%;font:inherit;font-size:14px;border:0;border-radius:10px;padding:10px 12px;background:#2a2f3a;color:#e9e9ec}.ctl .go{background:#f5c542;color:#1b1405;font-weight:800;min-width:96px}
+.ctl .go.stop{background:#a33a3a;color:#fff}
+.opts{display:flex;flex-wrap:wrap;gap:6px 16px;flex-basis:100%;font-size:14px}.opts label{display:flex;align-items:center;gap:6px}
+.opts input{width:18px;height:18px;accent-color:#f5c542}
+.rot{flex-basis:100%;background:#171b24;border-radius:10px;padding:10px 12px}.rot summary{cursor:pointer;font-weight:600}
+#rotl{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:8px;font-size:14px}
+#rotl label{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#rotl input{width:18px;height:18px;accent-color:#f5c542;flex:none}
+.ctl #cmsg{flex-basis:100%;color:#9a9a9a;font-size:12px}
+.set summary{cursor:pointer;font-weight:600}.set h3{font-size:11px;color:#9a9a9a;text-transform:uppercase;
+letter-spacing:.05em;margin:12px 0 4px}.set label{display:flex;align-items:center;justify-content:space-between;gap:10px;
+padding:6px 0;font-size:14px;border-bottom:1px solid #262a33}.set input[type=checkbox]{width:20px;height:20px;
+accent-color:#f5c542;flex:none}.set input[type=number],.set select{font:inherit;font-size:14px;border:0;border-radius:8px;
+padding:6px 8px;background:#2a2f3a;color:#e9e9ec;width:130px;flex:none}
+.tools{display:flex;gap:8px;margin-top:10px}.tools button{flex:1;font:inherit;font-size:14px;border:0;border-radius:10px;
+padding:10px 12px;background:#2a2f3a;color:#e9e9ec}
 #log{background:#141414;border-radius:12px;padding:10px;font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap;
 max-height:260px;overflow:auto}
 @media(max-width:420px){.r4{grid-template-columns:repeat(2,1fr)}}
 </style></head><body><div class="wrap">
-<header><img id="logo"><div><h1>Loot Farmer</h1><div class="sub" id="mode">&hellip;</div></div>
+<header><img id="logo"><div><h1>Loot Farmer</h1><div class="sub" id="mode">&hellip;</div><div class="sub" id="tune"></div></div>
 <div class="pill idle" id="state">&hellip;</div></header>
 <img id="f" alt="">
+<div class="card ctl"><select id="m"></select><button id="go" class="go">Start</button>
+<details id="rot" class="rot"><summary id="rots">Accounts in rotation</summary><div id="rotl"></div></details>
+<div class="opts" id="opts"><label><input type="checkbox" id="o_rotate_accounts">Switch accounts when all busy</label>
+<label><input type="checkbox" id="o_builder_base_enabled">Visit the Builder Base</label></div>
+<select id="pz"><option value="">Pause&hellip;</option><option value="15">15 min</option><option value="30">30 min</option>
+<option value="60">1 hour</option><option value="120">2 hours</option></select><button id="rg">Restart game</button>
+<input id="accq" type="search" placeholder="Search accounts" autocomplete="off"><select id="acc"></select><button id="sw">Switch account</button><button id="rs" title="Read the account list again (new accounts)">&#8635; Rescan accounts</button>
+<div id="cmsg"></div></div>
+<details class="card set" id="set"><summary>Settings</summary><div id="setl"></div>
+<div class="tools"><button id="scan">&#128269; Scan upgrades</button></div>
+</details>
 <div class="row r3" id="rates"></div>
 <div class="row r2" id="store"></div>
 <div class="row r4" id="g"></div>
 <h2>Accounts this session</h2><div class="card" id="loot"></div>
-<h2>Walls</h2><div class="card" id="walls"></div>
+<h2>Lifetime loot</h2><div class="card" id="life"></div>
 <h2>Activity</h2><div id="log"></div>
 </div><script>
 const Q=location.search, ic=n=>"ui/"+n+".png"+Q, $=id=>document.getElementById(id);
 $("logo").src=ic("king");
+let RUN=false,MODE="";
+async function cmd(o){$("cmsg").textContent="Sending…";try{const r=await fetch("cmd"+Q,{method:"POST",
+headers:{"Content-Type":"application/json"},body:JSON.stringify(o)});$("cmsg").textContent=(await r.json()).msg||"";}
+catch(e){$("cmsg").textContent="PC not reachable.";}setTimeout(tick,600);}
+$("go").onclick=()=>RUN?confirm("Stop farming?")&&cmd({action:"stop"}):cmd({action:"start",mode:$("m").value});
+$("m").onchange=()=>{$("opts").style.display=$("m").value==="farm"?"flex":"none";$("rot").style.display=["farm","loot_rotate"].includes($("m").value)?"block":"none";if(RUN&&$("m").value!==MODE){confirm("Switch to "+$("m").selectedOptions[0].text+"?")?
+cmd({action:"start",mode:$("m").value}):($("m").value=MODE);}};
+$("pz").onchange=()=>{const v=$("pz").value;$("pz").value="";if(v&&confirm("Pause for "+v+" minutes?"))cmd({action:"pause",minutes:+v});};
+$("rg").onclick=()=>confirm("Restart Clash of Clans?")&&cmd({action:"restart_game"});
+let ACCS=[];const esc=t=>t.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function fillAcc(){const q=$("accq").value.trim().toLowerCase(),keep=$("acc").value,
+L=ACCS.filter(([k,l])=>!q||l.toLowerCase().includes(q));$("accq").placeholder="Search "+ACCS.length+" account"+(ACCS.length==1?"":"s");
+$("acc").innerHTML=L.length?L.map(([k,l])=>`<option value="${esc(k)}">${esc(l)}</option>`).join(""):
+`<option value="">${ACCS.length?"No match":"No accounts saved yet"}</option>`;if(L.some(([k])=>k===keep))$("acc").value=keep;}
+$("accq").oninput=fillAcc;
+$("rs").onclick=()=>confirm("Read the account list from the game again?")&&cmd({action:"load_accounts"});
+$("sw").onclick=()=>{const a=$("acc").value;if(!a)return cmd({action:"load_accounts"});
+if(confirm("Switch to "+a+"?"))cmd({action:"switch_account",account:a});};
 const STATS=[["runtime","Runtime"],["attacks","Attacks","king"],["walls","Walls","wall"],["upgrades","Upgrades","hammer"],
-["switches","Switches","builder_icon"],["skipped","Skipped","shield"],["recoveries","Restarts"],["battery","Battery"]];
+["switches","Switches","builder_icon"],["skipped","Skipped","shield"],["errors","Errors"],["battery","Battery"]];
+for(const k of ["rotate_accounts","builder_base_enabled"])$("o_"+k).onchange=e=>cmd({action:"set_option",key:k,value:e.target.checked});
+$("scan").onclick=()=>confirm("Scan this account's upgrades in the game now?")&&cmd({action:"scan_upgrades"});
+function fillSet(S){const L=$("setl"),K=JSON.stringify(S.map(([g,fs])=>[g,fs.map(f=>[f[0],f[1],f[2],f[4]])]));
+if(L.dataset.k!==K){L.dataset.k=K;L.innerHTML=S.map(([g,fs])=>`<h3>${esc(g)}</h3>`+fs.map(([k,l,t,v,ch])=>
+`<label>${esc(l)}`+(t=="bool"?`<input type="checkbox" data-k="${k}">`:t=="choice"?`<select data-k="${k}">`+
+ch.map(c=>`<option>${esc(c)}</option>`).join("")+"</select>":`<input type="number" min="0" step="any" inputmode="decimal" data-k="${k}">`)
++"</label>").join("")).join("");
+L.querySelectorAll("[data-k]").forEach(i=>i.onchange=()=>{let v=i.type=="checkbox"?i.checked:i.tagName=="SELECT"?i.value:Number(i.value);
+if(i.type=="number"&&(i.value===""||!(v>=0)))return tick();cmd({action:"set_option",key:i.dataset.k,value:v});});}
+for(const[,fs]of S)for(const[k,,t,v]of fs){const i=L.querySelector(`[data-k="${k}"]`);if(!i||document.activeElement===i)continue;
+if(t=="bool")i.checked=!!v;else if(String(i.value)!==String(v))i.value=v;}}
 async function tick(){try{const s=await (await fetch("status"+Q,{cache:"no-store"})).json();
 const st=$("state");st.textContent=s.state;st.className="pill"+(/idle|stopped/i.test(s.state)?" idle":/recover/i.test(s.state)?" off":"");
-$("mode").textContent=s.mode?"Mode: "+s.mode:"";
+$("mode").textContent=s.mode?"Mode: "+s.mode:"";$("tune").textContent=s.tune?"Smart farming "+s.tune:"";
+$("tune").style.color=/^ON/.test(s.tune||"")?"#f5c542":"#9a9a9a";
+if(s.modes&&!$("m").options.length)$("m").innerHTML=s.modes.map(([v,ms])=>`<optgroup label="${v}">`+
+ms.map(([k,l])=>`<option value="${k}">${l}</option>`).join("")+"</optgroup>").join("");
+fillSet(s.settings||[]);
+const O=s.options||{};for(const k in O)if(document.activeElement!==$("o_"+k))$("o_"+k).checked=O[k];
+const RA=s.accounts||[],RT=s.rotation||[],RK=JSON.stringify([RA,RT]);if($("rotl").dataset.k!==RK&&!$("rotl").contains(document.activeElement)){
+$("rotl").dataset.k=RK;$("rots").textContent="Accounts in rotation: "+RT.length+" of "+RA.length;
+$("rotl").innerHTML=RA.map(([k])=>`<label><input type="checkbox" value="${esc(k)}"${RT.includes(k)?" checked":""}>${esc(k)}</label>`).join("")
+||'<span class="sub">Press Rescan accounts first.</span>';
+$("rotl").querySelectorAll("input").forEach(i=>i.onchange=()=>cmd({action:"set_rotation",
+accounts:[...$("rotl").querySelectorAll("input:checked")].map(x=>x.value)}));}
+const A=s.accounts||[],AK=JSON.stringify(A);if($("acc").dataset.k!==AK){$("acc").dataset.k=AK;ACCS=A;fillAcc();}
+$("sw").textContent=A.length?"Switch account":"Load accounts";if(s.current_acc&&$("acc").dataset.cur!==s.current_acc&&!$("accq").value){$("acc").dataset.cur=s.current_acc;$("acc").value=s.current_acc;}
+RUN=!!s.running;MODE=s.mode_key||"";if($("m").dataset.cur!==MODE){$("m").dataset.cur=MODE;$("m").value=MODE;}
+$("opts").style.display=$("m").value==="farm"?"flex":"none";
+$("rot").style.display=["farm","loot_rotate"].includes($("m").value)?"block":"none";
+$("go").textContent=RUN?"Stop":"Start";$("go").className="go"+(RUN?" stop":"");
+if(s.resume_in>0)$("cmsg").textContent="Paused - starts again in "+Math.ceil(s.resume_in/60)+" min.";
 const B=s.bb,I=k=>B&&k!="dark"?"b"+k:k;$("rates").className="row "+(B?"r2":"r3");
 const R=s.rates||{};$("rates").innerHTML=[["gold","gold"],["elixir","elixir"]].concat(B?[]:[["dark","dark"]]).map(([k,c])=>
-`<div class="c"><img src="${ic(I(k))}"><div style="min-width:0"><div class="v ${c}">${((R[k]||["—"])[0]).replace(" / h","").replace(/(\\.\\d)\\dM/,"$1M")}</div><div class="l">per hour</div><div class="l" style="text-transform:none">${((R[k]||["",""])[1]).replace(" this session"," total")}</div></div></div>`).join("");
+`<div class="c"><img src="${ic(I(k))}"><div style="min-width:0"><div class="v ${c}">${((R[k]||["—"])[0]).replace(" / h","").replace(/(\\.\\d)\\dM/,"$1M")}</div><div class="l">per hour</div><div class="l" style="text-transform:none">${((R[k]||["",""])[1]).replace(/^per hour$/,"")}</div></div></div>`).join("");
 $("store").innerHTML=[["s_gold","gold","gold"],["s_elixir","elixir","elixir"]].map(([k,i,c])=>
 `<div class="c"><img src="${ic(I(i))}"><div class="v ${c}">${s[k]??"—"}</div></div>`).join("");
 $("g").innerHTML=STATS.map(([k,l,i])=>`<div class="c s"><div class="l">${i?`<img src="${ic(i)}" style="height:14px;vertical-align:-2px"> `:""}${l}</div><div class="v">${s[k]??"-"}</div></div>`).join("");
 const L=s.loot||[];$("loot").innerHTML=L.length?L.map(r=>`<div class="acc"><b>${r[0]}</b>
 <span class="gold"><img src="${ic(I("gold"))}">${r[1]}</span><span class="elixir"><img src="${ic(I("elixir"))}">${r[3]}</span>
 ${B?"":`<span class="dark"><img src="${ic("dark")}">${r[5]}</span>`}<span><img src="${ic("king")}">${r[7]}</span></div>`).join(""):'<div class="sub">Shows up once farming starts.</div>';
-const W=s.walls_view||[];$("walls").innerHTML=W.length?W.map(w=>`<div class="wall"><b>${w[0]}</b><div class="${w[2]?"n":"ok"}">${w[1]}</div>${w[2]?`<div class="m">${w[2]}</div>`:""}</div>`).join(""):'<div class="sub">Scan an account in the planner to see its walls.</div>';
+const LT=s.lifetime||[[],""];$("life").innerHTML=`<div class="acc">`+LT[0].map(([i,c,t])=>`<span><img src="${ic(i)}">${t}</span>`).join("")+`</div><div class="sub">${LT[1]}</div>`;
 $("log").textContent=(s.log||[]).join("\\n");
 $("f").src="frame.jpg"+Q+"&t="+Date.now();}catch(e){const st=$("state");st.textContent="PC not reachable";st.className="pill off";}}
 tick();setInterval(tick,1500);</script></body></html>"""
 
 
-class PhoneView:
-    """Serves PHONE_PAGE, the latest frame and a status JSON. Read-only: nothing on it controls the bot."""
+PHONE_ACTIONS = ("start", "stop", "pause", "restart_game", "switch_account", "load_accounts", "set_option",
+                 "set_rotation", "scan_upgrades")
+PHONE_OPTIONS = ("rotate_accounts", "builder_base_enabled")  # Farm & Upgrade's two switches, by the mode picker
+# what the phone's Settings can change: gameplay only - never paths, keys, ports or anything that starts a program
+PHONE_SETTINGS = ("smart_farm", "ranked_battles", "loot_force_attack", "loot_require_both", "loot_gold_threshold", "loot_elixir_threshold",
+                  "deploy_spells", "deploy_speed", "hero_abilities", "surrender_damage_threshold", "battle_max_wait",
+                  "builder_upgrades_enabled", "skip_town_hall", "lab_upgrades_enabled", "pets_upgrades_enabled",
+                  "bank_spend_enabled", "bank_spend_threshold", "walls_batch", "builder_base_enabled", "bb_attacks_enabled",
+                  "bb_builder_upgrades", "bb_lab_upgrades", "bb_visit_hours", "rotate_accounts", "stop_when_all_busy")
+SETTING_KIND = {k: (label, kind) for _, _, fs in SETTINGS for k, label, kind in fs}
 
-    def __init__(self, port, key):
-        self.jpeg, self.status = b"", {"state": "Idle", "log": []}
+
+def phone_value(key, v):
+    """A setting sent from the phone, checked against its type (a yes/no, one of a list, a number 0..1e9) - or
+    None when it isn't one the phone may set."""
+    if key not in PHONE_SETTINGS:
+        return None
+    kind = SETTING_KIND[key][1]
+    if kind is bool:
+        return v if isinstance(v, bool) else None
+    if isinstance(kind, tuple):
+        return v if v in kind else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1e9:
+        return None
+    return int(v) if kind is int else float(v)
+
+
+class PhoneView:
+    """Serves PHONE_PAGE, the latest frame and a status JSON, and takes the page's commands (POST /cmd: start /
+    stop / pause / restart the game - nothing that taps the game or spends anything). The link's key is the only
+    lock, so the link is as good as the controls."""
+
+    def __init__(self, port, key, on_cmd=None):
+        self.jpeg, self.status, self.last_seen = b"", {"state": "Idle", "log": []}, 0
         view = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                path, _, query = self.path.partition("?")
+                if f"k={key}" not in query.split("&") or path != "/cmd" or not on_cmd:
+                    self.send_error(403)
+                    return
+                try:
+                    cmd = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 2000)))
+                    ok = isinstance(cmd, dict) and cmd.get("action") in PHONE_ACTIONS and (
+                        cmd["action"] != "set_option" or phone_value(cmd.get("key"), cmd.get("value")) is not None)
+                except (ValueError, TypeError):
+                    ok = False
+                if ok:
+                    on_cmd(cmd)
+                body = json.dumps({"ok": ok, "msg": "Sent to the PC." if ok else "Unknown command."}).encode()
+                self.send_response(200 if ok else 400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_GET(self):
                 path, _, query = self.path.partition("?")
                 if f"k={key}" not in query.split("&"):
                     self.send_error(403, "Missing or wrong access key - use the full link shown in the app.")
                     return
+                view.last_seen = time.time()  # someone has the page open (the idle view only runs then)
                 if path == "/frame.jpg":
                     body, ctype = view.jpeg, "image/jpeg"
                 elif re.fullmatch(r"/ui/[a-z_]+\.png", path):  # the page's Clash icons (wiki/ui)
@@ -4072,6 +5864,52 @@ def _pid_image(pid):
         return buf.value if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else None
     finally:
         k32.CloseHandle(h)
+
+
+def post_discord(cfg, text, files=()):
+    """Best effort: a failed post is logged, never raised. True = sent, False = not now, None = never will be (bad or
+    deleted webhook). files: [(filename, bytes)], up to 10."""
+    hook = cfg.get("discord_webhook") or ""
+    if not hook.startswith("http"):
+        try:
+            hook = base64.b64decode(hook).decode()
+        except Exception:
+            return
+    if not hook.startswith("https://discord.com/api/webhooks/"):
+        return
+    payload = json.dumps({"content": text[:1900]})
+    if files:  # multipart: the message as payload_json + each file as files[i]
+        b = "----LootFarmer" + secrets.token_hex(8)
+        nl = "\r\n"
+        parts = [f'--{b}{nl}Content-Disposition: form-data; name="payload_json"{nl}'
+                 f'Content-Type: application/json{nl}{nl}{payload}{nl}'.encode()]
+        for i, (name, data) in enumerate(files[:10]):
+            parts += [f'--{b}{nl}Content-Disposition: form-data; name="files[{i}]"; filename="{name}"{nl}'
+                      f'Content-Type: application/octet-stream{nl}{nl}'.encode(), data, nl.encode()]
+        body, ctype = b"".join(parts) + f"--{b}--{nl}".encode(), f"multipart/form-data; boundary={b}"
+    else:
+        body, ctype = payload.encode(), "application/json"
+    for i in range(5):  # at start-up the network may not be up yet; Discord rate-limits with 429 + retry_after
+        try:
+            req = urllib.request.Request(hook, body, method="POST",
+                                         headers={"Content-Type": ctype, "User-Agent": "LootFarmer"})
+            urllib.request.urlopen(req, timeout=60).close()
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504):
+                log_file.warning(f"Discord post refused: {e}")
+                return
+            wait = 5 * (i + 1)
+            try:
+                wait = float(json.loads(e.read()).get("retry_after", wait)) + 1
+            except Exception:
+                pass
+        except Exception as e:
+            log_file.info(f"Discord post failed (try {i + 1}): {e}")
+            wait = 10 * (i + 1)
+        time.sleep(min(wait, 60))
+    log_file.warning("Discord post failed 5 times - giving up on this message.")
+    return False
 
 
 class Tunnel:
@@ -4241,7 +6079,7 @@ PAN_DIRS = {"top-left": (1, 1), "top-right": (-1, 1), "bottom-left": (1, -1), "b
             "left": (1, 0), "right": (-1, 0), "top": (0, 1), "bottom": (0, -1)}
 
 
-def pan_view(adb, where, frame_w=1920, frame_h=1080):
+def pan_view(adb, where, frame_w=1920):
     """Drag the battle camera as far as it goes towards `where` (e.g. 'top-left' shows the map's top-left edge).
     The game stops at the map edge, so the view is identical every attack and saved drop points line up.
     Slow drags on the open map area (away from the buttons and troop bar) so nothing gets tapped or flung."""
@@ -4281,6 +6119,36 @@ def bs_conf_set(values):
         f.write(s)
 
 
+def find_device(adb, cfg):
+    """Connect to the emulator and pick it: the configured address first, then the ADB ports BlueStacks itself
+    lists in bluestacks.conf (another instance / a non-default port). A fresh adb server takes ~2 s to list
+    emulators, so it waits a few s. Returns (devices, notes for the log)."""
+    targets = [cfg["auto_connect_target"]] if cfg["auto_connect_target"] else []
+    try:
+        conf = open(BS_CONF, encoding="utf-8").read()
+    except OSError:
+        conf = ""
+    targets += [f"127.0.0.1:{p}" for p in re.findall(r'status\.adb_port="(\d+)"', conf)]
+    targets = list(dict.fromkeys(targets))
+    notes = []
+    for t in targets:
+        if f"{t}\toffline" in adb.host("devices", timeout=10):  # a dead connection left over: drop it first
+            adb.host("disconnect", t, timeout=10)
+        out = adb.connect(t)
+        notes.append(f"adb connect {t}: {out}")
+        if out.startswith(("connected", "already connected")):
+            break
+    end = time.time() + 6
+    while not (devs := adb.devices()) and time.time() < end:
+        time.sleep(1)
+    if devs and adb.device not in devs:
+        adb.device = next((t for t in targets if t in devs), devs[0])
+    if not devs and 'enable_adb_access="0"' in conf:
+        notes.append("BlueStacks has ADB turned off: BlueStacks Settings > Advanced > Android Debug Bridge "
+                     "(ADB) > on, then press the reconnect button.")
+    return devs, notes
+
+
 def process_running(exe):
     try:
         if IS_MAC:
@@ -4297,48 +6165,39 @@ def process_running(exe):
     return os.path.basename(exe).lower() in out.lower()
 
 
-def post_discord(cfg, text, files=()):
-    """Best effort: a failed post is logged, never raised. files: [(filename, bytes)], up to 10."""
-    hook = cfg.get("discord_webhook") or ""
-    if not hook.startswith("http"):
+def get_cloudflared(exe):
+    """Download cloudflared (Cloudflare's own release on GitHub) and keep it only if Windows says it's validly
+    signed by Cloudflare - the same check Setup does. True when it's in place."""
+    if not IS_WIN:  # (a Windows download)
+        log_file.info("cloudflared isn't installed (brew install cloudflared) - the Anywhere link stays off.")
+        return False
+    url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+    tmp = exe + ".download"
+    log_file.info("cloudflared.exe is missing (needed for the Anywhere link) - downloading it from Cloudflare.")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "LootFarmer"}),
+                                    timeout=120) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+        ps = ("$s = Get-AuthenticodeSignature -LiteralPath $env:LF_EXE; "
+              "if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like '*Cloudflare*') { 'ok' }")
+        ok = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                            timeout=60, creationflags=NO_WINDOW, env=dict(os.environ, LF_EXE=tmp)).stdout.strip()
+        if ok != "ok":
+            os.remove(tmp)
+            log_file.warning("The downloaded cloudflared.exe isn't signed by Cloudflare - deleted it. The Anywhere "
+                             "link stays off.")
+            return False
+        os.replace(tmp, exe)
+        log_file.info("cloudflared.exe downloaded (signed by Cloudflare).")
+        return True
+    except Exception as e:
         try:
-            hook = base64.b64decode(hook).decode()
-        except Exception:
-            return
-    if not hook.startswith("https://discord.com/api/webhooks/"):
-        return
-    payload = json.dumps({"content": text[:1900]})
-    if files:  # multipart: the message as payload_json + each file as files[i]
-        b = "----LootFarmer" + secrets.token_hex(8)
-        nl = "\r\n"
-        parts = [f'--{b}{nl}Content-Disposition: form-data; name="payload_json"{nl}'
-                 f'Content-Type: application/json{nl}{nl}{payload}{nl}'.encode()]
-        for i, (name, data) in enumerate(files[:10]):
-            parts += [f'--{b}{nl}Content-Disposition: form-data; name="files[{i}]"; filename="{name}"{nl}'
-                      f'Content-Type: application/octet-stream{nl}{nl}'.encode(), data, nl.encode()]
-        body, ctype = b"".join(parts) + f"--{b}--{nl}".encode(), f"multipart/form-data; boundary={b}"
-    else:
-        body, ctype = payload.encode(), "application/json"
-    for i in range(5):  # at start-up the network may not be up yet; Discord rate-limits with 429 + retry_after
-        try:
-            req = urllib.request.Request(hook, body, method="POST",
-                                         headers={"Content-Type": ctype, "User-Agent": "LootFarmer"})
-            urllib.request.urlopen(req, timeout=60).close()
-            return True
-        except urllib.error.HTTPError as e:
-            if e.code not in (429, 500, 502, 503, 504):
-                log_file.warning(f"Discord post refused: {e}")
-                return
-            wait = 5 * (i + 1)
-            try:
-                wait = float(json.loads(e.read()).get("retry_after", wait)) + 1
-            except Exception:
-                pass
-        except Exception as e:
-            log_file.info(f"Discord post failed (try {i + 1}): {e}")
-            wait = 10 * (i + 1)
-        time.sleep(min(wait, 60))
-    log_file.warning("Discord post failed 5 times - giving up on this message.")
+            os.remove(tmp)
+        except OSError:
+            pass
+        log_file.warning(f"Couldn't download cloudflared.exe ({e}) - the Anywhere link stays off. Run Setup.bat to "
+                         "install it, or check that antivirus isn't removing it.")
+        return False
 
 
 SHORTCUT_PS = r"""
@@ -4490,6 +6349,17 @@ def touch_writer(dev, ev):
     return write
 
 
+def touch_release(adb):
+    """Lift every finger on the touch device - a pinch cut short can leave one 'down', and the game then ignores
+    the next drag."""
+    d = touch_device(adb)
+    if not d:
+        return
+    ev = touch_ev(adb)
+    b = b"".join(ev(3, 47, s) + ev(3, 57, -1) for s in range(2)) + ev(1, 330, 0) + ev(0, 0, 0)
+    adb.shell(touch_writer(d[0], ev)(b), timeout=10)
+
+
 def zoom_out(adb, times=3, W=1920, H=1080, spread=((460, 900), (1460, 1020))):
     """Two-finger pinch (fingers moving together) = the game's zoom-out, sent straight to the touch device.
     Stops at the game's limit, so extra pinches are harmless. Raw input_event structs are written in one shell
@@ -4570,14 +6440,90 @@ def battery():
 # ---------------------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------------------
-BG, CARD, MUTED, TEXT = "#1c1c1c", "#2b2b2b", "#9a9a9a", "#e6e6e6"
-SIDE, NAV_ON = "#141414", "#262b33"  # sidebar, selected page
-# what the mode picker shows: mode -> (title, one line, icon in wiki/ui)
-MODES = {"farm": ("Full farm", "Attacks, upgrades, walls", "king"), "loot": ("Loot only", "Just attack", "gold"),
-         "walls": ("Walls only", "Farm + buy walls", "wall"),
-         "bb_loot": ("BB loot", "Builder Base attacks", "bgold"),
-         "bb_farm": ("BB farm", "Builder Base + upgrades", "builderhall")}
-GREEN, AMBER, RED, BLUE, GOLD, PINK = "#4cc38a", "#e5b454", "#ff6b6b", "#57a6ff", "#f5c542", "#d77bff"
+BG, CARD, MUTED, TEXT = "#0f1218", "#171b24", "#8a93a8", "#eceef4"  # page, card, secondary text, text
+SIDE, NAV_ON = "#0b0d12", "#1a1f2b"  # sidebar, selected page
+CARD2, CARD_HI, DEEP, LINE = "#1f2430", "#2a3142", "#0b0d12", "#252b38"  # tile in a card, hover, wells, borders
+# what the mode picker shows: mode -> (name, what it does, icon in wiki/ui), grouped by village
+MODES = {"farm": ("Farm & Upgrade", "Attacks and keeps every builder, the lab and pets busy.", "king"),
+         "loot": ("Attack Only", "Just attacks on this account - no upgrades, walls or switching.", "gold"),
+         "loot_rotate": ("Fill & Switch", "Attacks until gold, elixir + dark are all full, then the next account in the rotation.", "builder_icon"),
+         "walls": ("Walls", "Farms and spends the storages on walls.", "wall"),
+         "bb_farm": ("Farm & Upgrade", "Builder Base attacks + upgrades (Star Lab, Clock Tower boost, cart).",
+                     "builderhall"),
+         "bb_loot": ("Attack Only", "Builder Base attacks only - daily stars and loot.", "bgold"),
+         "bb_elixir": ("Elixir Farm", "Builder Base: places 1 troop and surrenders straight away, claims the "
+                                      "Elixir Cart every 10 attacks.", "belixir"),
+         "bb_walls": ("Walls", "Builder Base walls: farms and buys them.", "wall")}
+VILLAGES = (("Home Village", ("farm", "loot", "loot_rotate", "walls")), ("Builder Base", ("bb_farm", "bb_loot", "bb_elixir", "bb_walls")))
+mode_name = lambda m: f"{MODES[m][0]} · {'Builder Base' if m.startswith('bb_') else 'Home Village'}"
+GREEN, AMBER, RED, BLUE, GOLD, PINK = "#3ddc97", "#f2b84b", "#ff6b6b", "#5aa9ff", "#f5b942", "#e07bff"
+
+
+def mix(a, b, t):
+    """Colour between a and b ('#rrggbb'), t 0..1."""
+    a, b = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
+
+
+def retheme(root):
+    """Sun Valley's dark sprites (buttons, inputs, switches...) recoloured to the app's palette: neutral greys get
+    the navy tint of BG/CARD, the blue accent becomes Clash gold. Then flat rounded cards and matching colours."""
+    try:  # (Tk hands sprites back without their alpha: recolour the sheet's PNG, then cut every sprite again)
+        im = Image.open(os.path.join(os.path.dirname(sv_ttk.__file__), "theme", "spritesheet_dark.png")).convert("RGBA")
+    except OSError:
+        im = None
+    if im is not None:
+        a = np.asarray(im).astype(np.float32)
+        rgb = a[:, :, :3]
+        hsv0 = cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGB2HSV)  # the accent, found before any tinting
+        blue = (hsv0[:, :, 0] >= 90) & (hsv0[:, :, 0] <= 115) & (hsv0[:, :, 1] > 70)  # #57c8ff, #2f60d8
+        sat = rgb.max(axis=2) - rgb.min(axis=2)
+        v = rgb.mean(axis=2)
+        t = np.clip((v - 70) / 110, 0, 1)[:, :, None]  # dark greys tinted fully, light ones (ticks) kept
+        tint = np.stack([v * 0.78, v * 0.86, v * 1.06 + 6], axis=2)
+        rgb = np.where((sat < 20)[:, :, None], tint * (1 - t) + rgb * t, rgb)
+        u8 = np.clip(rgb, 0, 255).astype(np.uint8)
+        hsv = cv2.cvtColor(u8, cv2.COLOR_RGB2HSV)
+        hsv[:, :, 0] = np.where(blue, 20, hsv[:, :, 0])  # -> gold (OpenCV hue 20 = 40 degrees)
+        hsv[:, :, 1] = np.where(blue, np.minimum(hsv[:, :, 1], 190), hsv[:, :, 1])
+        u8 = np.where(blue[:, :, None], cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB), u8)
+        path = os.path.join(tempfile.gettempdir(), "lootfarmer_sprites.png")
+        Image.fromarray(np.dstack([u8, a[:, :, 3].astype(np.uint8)]), "RGBA").save(path)
+        root.tk.call("spritesheet", "configure", "-file", path)
+        root.tk.eval("""foreach {n x y w h} $::spriteinfo {
+            $::ttk::theme::sv_dark::I($n) copy spritesheet -from $x $y [expr {$x+$w}] [expr {$y+$h}] -compositingrule set
+        }""")
+    # cards: flat, rounded, a hairline border (the theme's card sprite is grey and shadowed)
+    k = 3  # drawn 3x, scaled down: smooth corners
+    im = Image.new("RGBA", (40 * k, 40 * k), (0, 0, 0, 0))
+    ImageDraw.Draw(im).rounded_rectangle((0, 0, 40 * k - 1, 40 * k - 1), radius=12 * k, fill=CARD, outline=LINE,
+                                         width=k)
+    root._card_img = ImageTk.PhotoImage(im.resize((40, 40), Image.LANCZOS), master=root)
+    # the theme re-applies its base colours on every <<ThemeChanged>>: give it ours, so they stick
+    root.tk.eval(f"set ttk::theme::sv_dark::colors(-bg) {CARD}; set ttk::theme::sv_dark::colors(-selbg) {GOLD}; "
+                 f"set ttk::theme::sv_dark::colors(-selfg) #1b1405")
+    root.tk.eval("configure_colors")
+    s = ttk.Style(root)
+    s.element_create("LF.Card.field", "image", root._card_img, border=14, padding=4, sticky="nsew")
+    s.layout("Card.TFrame", [("LF.Card.field", {"sticky": "nsew", "children": [
+        ("Card.padding", {"expand": 1, "sticky": "nsew"})]})])
+    s.configure(".", background=CARD, foreground=TEXT, selectbackground=GOLD, selectforeground="#1b1405")
+    s.configure("Flat.TFrame", background=CARD)
+    s.configure("BgMuted.TLabel", background=BG, foreground=MUTED)
+    for st in ("TLabel", "TCheckbutton", "Switch.TCheckbutton", "TRadiobutton", "Big.TLabel", "Muted.TLabel",
+               "CardTitle.TLabel", "Title.TLabel", "Sub.TLabel", "Res.TLabel", "CardValue.TLabel", "Pill.TLabel"):
+        s.configure(st, background=CARD)
+    im = Image.new("RGBA", (40 * k, 40 * k), (0, 0, 0, 0))
+    ImageDraw.Draw(im).rounded_rectangle((0, 0, 40 * k - 1, 40 * k - 1), radius=10 * k, fill=CARD2)
+    root._tile_img = ImageTk.PhotoImage(im.resize((40, 40), Image.LANCZOS), master=root)
+    s.element_create("LF.Tile.field", "image", root._tile_img, border=12, padding=2, sticky="nsew")
+    s.layout("Tile.TFrame", [("LF.Tile.field", {"sticky": "nsew", "children": [
+        ("Tile.padding", {"expand": 1, "sticky": "nsew"})]})])
+    for st in ("TFrame", "TNotebook", "Bg.TLabel", "Bg.Switch.TCheckbutton", "Bg.TRadiobutton"):
+        s.configure(st, background=BG)
+    s.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT)
+    s.configure("Treeview.Heading", background=CARD2, foreground=MUTED)
+    s.map("Treeview", background=[("selected", CARD_HI)], foreground=[("selected", TEXT)])
 LEVEL_COLORS = {"info": TEXT, "ok": GREEN, "warn": AMBER, "err": RED}
 UI_SCALE = 1.0  # set from the real DPI at startup so the layout isn't tiny on 150-200% displays
 
@@ -4587,33 +6533,113 @@ def S(*v):
     return r if len(r) > 1 else r[0]
 
 
+def fade(w, key, opt, to, ms=160, item=None):
+    """Animate a colour option (bg / fg / a canvas item's fill or outline) to `to` over `ms`. One animation per
+    (widget, key) at a time: a new one takes over from wherever the last one got to."""
+    jobs = w.__dict__.setdefault("_fades", {})
+    if key in jobs:
+        w.after_cancel(jobs.pop(key))
+    get = (lambda: w.itemcget(item, opt)) if item else (lambda: w.cget(opt))
+    put = (lambda c: w.itemconfigure(item, **{opt: c})) if item else (lambda c: w.config(**{opt: c}))
+    start = get() or to
+    if not start.startswith("#") or len(start) != 7:
+        return put(to)
+    steps = max(1, ms // 16)
+
+    def step(i=1):
+        put(mix(start, to, 1 - (1 - i / steps) ** 3))  # ease-out
+        if i < steps:
+            jobs[key] = w.after(16, step, i + 1)
+        else:
+            jobs.pop(key, None)
+    step()
+
+
+class Pill(tk.Canvas):
+    """A rounded button: optional icon + text, a smooth hover fade, and a gold ring when selected."""
+
+    def __init__(self, parent, text, command=None, icon=None, bg=BG, fill=CARD2, hover=CARD_HI, fg=TEXT,
+                 font=(UI_FONT, 9, "bold"), padx=10, pady=6, radius=10, ring=GOLD):
+        self.f = tkfont.Font(parent, font=font)
+        self.icon, self.padx, self.pady, self.radius, self.ring = icon, S(padx), S(pady), S(radius), ring
+        self.fill, self.hover, self.fg, self.command, self.selected, self.enabled = fill, hover, fg, command, False, True
+        super().__init__(parent, bg=bg, highlightthickness=0, cursor="hand2")
+        self.shape = self.create_polygon(0, 0, 0, 0, smooth=True, fill=fill, outline=fill, width=S(2))
+        self.img = self.create_image(0, 0, anchor="w", image=icon) if icon else None
+        self.txt = self.create_text(0, 0, anchor="w", text=text, fill=fg, font=self.f)
+        self.layout()
+        self.bind("<Enter>", lambda e: self.enabled and fade(self, "fill", "fill", self.hover, item=self.shape))
+        self.bind("<Leave>", lambda e: fade(self, "fill", "fill", self.fill, item=self.shape))
+        self.bind("<ButtonRelease-1>", lambda e: self.enabled and self.command and self.command())
+
+    def layout(self):
+        iw = self.icon.width() + S(7) if self.icon else 0
+        ih = self.icon.height() if self.icon else 0
+        w = self.padx * 2 + iw + self.f.measure(self.itemcget(self.txt, "text"))
+        h = self.pady * 2 + max(ih, self.f.metrics("linespace"))
+        self.config(width=w, height=h)
+        r, x1, y1 = self.radius, w - 1, h - 1
+        self.coords(self.shape, r, 1, x1 - r, 1, x1, 1, x1, r, x1, y1 - r, x1, y1, x1 - r, y1, r, y1, 1, y1, 1, y1 - r,
+                    1, r, 1, 1)
+        if self.img:
+            self.coords(self.img, self.padx, h // 2)
+        self.coords(self.txt, self.padx + iw, h // 2)
+
+    def set(self, text=None, fill=None, hover=None, fg=None, enabled=None):
+        if text is not None:
+            self.itemconfigure(self.txt, text=text)
+            self.layout()
+        if fill:
+            self.fill = fill
+            fade(self, "fill", "fill", fill, item=self.shape)
+        if hover:
+            self.hover = hover
+        if fg:
+            self.itemconfigure(self.txt, fill=fg)
+        if enabled is not None:
+            self.enabled = enabled
+            self.config(cursor="hand2" if enabled else "arrow")
+
+    def select(self, on):
+        self.selected = on
+        fade(self, "ring", "outline", self.ring if on else self.fill, ms=220, item=self.shape)
+
+
 
 class DropLinePicker(tk.Toplevel):
-    """Click to pin-point the troop drop line on a live screenshot. 1st click = start, 2nd = end, further clicks
-    move whichever marker is nearer. Refresh grabs a new screenshot (e.g. once you're on the scouting screen)."""
+    """Draw a drop line on a live screenshot: every click adds the next point - as many as you like, so the line
+    can follow the base's edge round a corner. Drag a point to move it, right-click one to delete it. Refresh grabs
+    a new screenshot (e.g. once you're on the scouting screen)."""
 
-    def __init__(self, app, frame, keys=("deploy_point", "deploy_line_end"), what="Troop"):
+    def __init__(self, app, frame, line="deploy_line", what="Troop"):
         super().__init__(app)
-        self.app, self.keys, self.what = app, keys, what
+        self.app, self.line, self.what = app, line, what
         self.title(f"{what} drop line")
         self.configure(bg=BG)
-        fp = app.cfg["fixed_points"]
-        self.pts = [fp.get(keys[0]), fp.get(keys[1])]
-        self.pts = [list(p) if p else None for p in self.pts]
+        self.pts, self.grab = fixed_path(app.cfg["fixed_points"], line), None
+        if len(self.pts) == 2 and self.pts[0] == self.pts[1]:
+            self.pts = self.pts[:1]  # one spot
         bar = ttk.Frame(self, padding=S(12, 10))
         bar.pack(fill="x")
-        ttk.Label(bar, text="On the scouting screen: 'Zoom out + pan', then click where the line STARTS and ENDS "
-                            "(grass outside the red border).").pack(side="left")
+        ttk.Label(bar, text="On the scouting screen: 'Zoom out + pan', then click along the grass outside the base.",
+                  style="Muted.TLabel").pack(side="left")
         ttk.Button(bar, text="Save", style="Accent.TButton", command=self.save).pack(side="right")
         ttk.Button(bar, text="Refresh screenshot", command=self.refresh).pack(side="right", padx=S(8))
         ttk.Button(bar, text="Zoom out + pan + refresh", command=self.pan).pack(side="right")
-        ttk.Button(bar, text="Clear", command=self.clear).pack(side="right")
+        ttk.Button(bar, text="Clear", command=self.clear).pack(side="right", padx=S(8))
+        ttk.Button(bar, text="Undo point", command=self.undo).pack(side="right")
         self.info = ttk.Label(self, style="Muted.TLabel", padding=S(12, 0, 12, 6))
         self.info.pack(anchor="w")
         self.cv = tk.Canvas(self, highlightthickness=0, bg=BG, cursor="crosshair")
         self.cv.pack(padx=S(12), pady=S(0, 12))
-        self.cv.bind("<Button-1>", self.click)
+        self.cv.bind("<ButtonPress-1>", self.press)
+        self.cv.bind("<B1-Motion>", self.move)
+        self.cv.bind("<ButtonRelease-1>", lambda e: setattr(self, "grab", None))
+        self.cv.bind("<Button-3>", self.remove)
+        if IS_MAC:  # Tk on macOS calls the right button 2
+            self.cv.bind("<Button-2>", self.remove)
         self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Control-z>", lambda e: self.undo())
         self.show(frame)
         self.transient(app)
         self.focus_set()
@@ -4631,34 +6657,63 @@ class DropLinePicker(tk.Toplevel):
         self.cv.delete("all")
         self.cv.create_image(0, 0, anchor="nw", image=self.photo)
         k = self.scale
-        a, b = self.pts
-        if a and b:
+        fp = self.app.cfg["fixed_points"]
+        for other in ("deploy_line", "deploy_line_2"):  # the other troop line, for reference (same view)
+            op = fixed_path(fp, other) if other != self.line else []
+            if len(op) > 1:
+                self.cv.create_line(*[v * k for q in op for v in q], fill="white", width=S(3), dash=(6, 4))
+        if len(self.pts) > 1:
             for w, col in ((S(8), "black"), (S(4), "#ffd21f")):  # dark outline so it shows on grass
-                self.cv.create_line(a[0] * k, a[1] * k, b[0] * k, b[1] * k, fill=col, width=w, capstyle="round")
-        r = S(11)
-        for p, label, col in ((a, "START", GREEN), (b, "END", BLUE)):
-            if p:
-                x, y = p[0] * k, p[1] * k
-                self.cv.create_oval(x - r, y - r, x + r, y + r, outline="white", width=S(3), fill=col)
-                for dx, dy, c in ((2, 2, "black"), (0, 0, "white")):
-                    self.cv.create_text(x + r + 6 + dx, y - r - 6 + dy, text=label, fill=c, anchor="w",
-                                        font=(UI_FONT, 12, "bold"))
-        self.info.config(text=f"Start: {tuple(a) if a else '-'}     End: {tuple(b) if b else '- (one spot only)'}")
+                self.cv.create_line(*[v * k for q in self.pts for v in q], fill=col, width=w, capstyle="round",
+                                    joinstyle="round")
+        r = S(10)
+        for i, q in enumerate(self.pts):
+            x, y = q[0] * k, q[1] * k
+            col = GREEN if i == 0 else BLUE if i == len(self.pts) - 1 else GOLD
+            self.cv.create_oval(x - r, y - r, x + r, y + r, outline="white", width=S(2), fill=col)
+            label = "START" if i == 0 else "END" if i == len(self.pts) - 1 else str(i + 1)
+            for dx, dy, c in ((2, 2, "black"), (0, 0, "white")):
+                self.cv.create_text(x + r + 5 + dx, y - r - 5 + dy, text=label, fill=c, anchor="w",
+                                    font=(UI_FONT, 11, "bold"))
+        n = len(self.pts)
+        self.info.config(text=("No points yet - click where the line starts." if not n else
+                               "1 point: every troop goes on that one spot - click on to make a line." if n == 1 else
+                               f"{n} points - troops are spread evenly along the whole line.")
+                         + "   Each click adds the next point · drag a point to move it · right-click removes it.")
 
-    def click(self, e):
-        p = [int(e.x / self.scale), int(e.y / self.scale)]
-        a, b = self.pts
-        if not a:
-            self.pts[0] = p
-        elif not b:
-            self.pts[1] = p
-        else:  # move the nearer marker
-            near = min((0, 1), key=lambda i: (self.pts[i][0] - p[0]) ** 2 + (self.pts[i][1] - p[1]) ** 2)
-            self.pts[near] = p
+    def near(self, e):
+        """Index of the point under the mouse, or None."""
+        r = S(14)
+        hits = [(abs(q[0] * self.scale - e.x) + abs(q[1] * self.scale - e.y), i) for i, q in enumerate(self.pts)]
+        d, i = min(hits, default=(r * 9, None))
+        return i if d <= r * 1.5 else None
+
+    def press(self, e):
+        i = self.near(e)
+        if i is None:  # empty ground: the next point of the line
+            self.pts.append([int(e.x / self.scale), int(e.y / self.scale)])
+            i = len(self.pts) - 1
+        self.grab = i
         self.draw()
 
+    def move(self, e):
+        if self.grab is not None:
+            self.pts[self.grab] = [int(e.x / self.scale), int(e.y / self.scale)]
+            self.draw()
+
+    def remove(self, e):
+        i = self.near(e)
+        if i is not None:
+            self.pts.pop(i)
+            self.draw()
+
+    def undo(self):
+        if self.pts:
+            self.pts.pop()
+            self.draw()
+
     def clear(self):
-        self.pts = [None, None]
+        self.pts = []
         self.draw()
 
     def refresh(self):
@@ -4669,39 +6724,46 @@ class DropLinePicker(tk.Toplevel):
         where = self.app.cfg.get("deploy_pan", "off")
         if where not in PAN_DIRS:
             return messagebox.showinfo("Pan", "Set 'Pan view before deploying' in Settings > Battle first.", parent=self)
-        self.app.bg(lambda: (zoom_out(self.app.adb), pan_view(self.app.adb, where), time.sleep(0.6),
+        self.app.bg(lambda: (zoom_out(self.app.adb), touch_release(self.app.adb), pan_view(self.app.adb, where), time.sleep(0.6),
                              self.app.ui(self.refresh)))
 
     def save(self):
-        a, b = self.pts
-        if not a:
-            return messagebox.showinfo("Drop line", "Click at least the start point.", parent=self)
         fp = self.app.cfg["fixed_points"]
-        self.app.cfg["line_view"] = 2  # picked on the zoomed-out view the bot deploys on (v17+)
-        fp[self.keys[0]] = a
-        if b:
-            fp[self.keys[1]] = b
-        else:
-            fp.pop(self.keys[1], None)
+        start, end = LINE_KEYS[self.line]
+        if not self.pts and self.line == "deploy_line":
+            return messagebox.showinfo("Drop line", "Click at least one point.", parent=self)
+        for key in (self.line, start, end):
+            fp.pop(key, None)
+        if self.pts:
+            fp[self.line] = self.pts
+            fp[start] = self.pts[0]  # (the Setup points list + older versions)
+            if len(self.pts) > 1:
+                fp[end] = self.pts[-1]
+            self.app.cfg["line_view"] = 2  # picked on the zoomed-out view the bot deploys on (v17+)
         save_config(self.app.cfg)
-        self.app.log(f"{self.what} drop line saved: {tuple(a)} -> {tuple(b) if b else 'single spot'}.", "ok")
+        self.app.log(f"{self.what} line saved: {len(self.pts)} point{'s' if len(self.pts) != 1 else ''}." if self.pts
+                     else f"{self.what} line removed" + (" - every troop goes on the first line." if
+                                                         self.line == "deploy_line_2" else "."), "ok")
         self.app.refresh_setup()
         self.destroy()
 
 
 class BuilderDropPicker(DropLinePicker):
     """Capture one battlefield drop location for each Builder Base card and Battle Machine."""
+    KEYS = tuple(f"bb_deploy_{i}" for i in range(1, 7)) + ("bb_deploy_hero",)
 
     def __init__(self, app, frame):
-        keys = tuple(f"bb_deploy_{i}" for i in range(1, 7)) + ("bb_deploy_hero",)
-        super().__init__(app, frame, keys=keys, what="Builder Base")
+        super().__init__(app, frame, what="Builder Base")
         self.title("Builder Base drop points")
-        self.pts = [list(app.cfg["fixed_points"][k]) if app.cfg["fixed_points"].get(k) else None for k in keys]
+        fp = app.cfg["fixed_points"]
+        self.pts = [list(fp[k]) if fp.get(k) else None for k in self.KEYS]
         self.draw()
 
     def draw(self):
         self.cv.delete("all")
         self.cv.create_image(0, 0, anchor="nw", image=self.photo)
+        if len(self.pts) != len(self.KEYS):
+            return  # the base class draws once while it is still being set up, with the home drop line's points
         for i, p in enumerate(self.pts):
             if not p:
                 continue
@@ -4716,18 +6778,31 @@ class BuilderDropPicker(DropLinePicker):
                   if next_slot is not None else "All seven locations set — click a marker to move it.")
         self.info.config(text=prompt)
 
-    def click(self, e):
+    def press(self, e):
         p = [int(e.x / self.scale), int(e.y / self.scale)]
-        missing = next((i for i, point in enumerate(self.pts) if point is None), None)
-        if missing is not None:
-            self.pts[missing] = p
-        else:
-            near = min(range(len(self.pts)), key=lambda i: (self.pts[i][0]-p[0])**2 + (self.pts[i][1]-p[1])**2)
-            self.pts[near] = p
+        i = next((i for i, point in enumerate(self.pts) if point is None), None)
+        if i is None:
+            i = min(range(len(self.pts)), key=lambda i: (self.pts[i][0]-p[0])**2 + (self.pts[i][1]-p[1])**2)
+        self.pts[i] = p
+        self.grab = i
         self.draw()
 
+    def remove(self, e):
+        p = [int(e.x / self.scale), int(e.y / self.scale)]
+        hits = [((q[0]-p[0])**2 + (q[1]-p[1])**2, i) for i, q in enumerate(self.pts) if q]
+        d, i = min(hits, default=(None, None))
+        if i is not None and d <= (S(20) / self.scale) ** 2:
+            self.pts[i] = None
+            self.draw()
+
+    def undo(self):
+        i = max((i for i, q in enumerate(self.pts) if q), default=None)
+        if i is not None:
+            self.pts[i] = None
+            self.draw()
+
     def clear(self):
-        self.pts = [None] * 7
+        self.pts = [None] * len(self.KEYS)
         self.draw()
 
     def pan(self):
@@ -4736,7 +6811,7 @@ class BuilderDropPicker(DropLinePicker):
 
     def save(self):
         fp = self.app.cfg["fixed_points"]
-        for key, point in zip(self.keys, self.pts):
+        for key, point in zip(self.KEYS, self.pts):
             if point:
                 fp[key] = point
             else:
@@ -4747,9 +6822,6 @@ class BuilderDropPicker(DropLinePicker):
         self.destroy()
 
 
-PRETTY = {"ottos outpost": "O.T.T.O's Outpost", "x bow": "X-Bow", "builders hut": "Builder's Hut",
-          "multi archer tower": "Multi-Archer Tower", "multi gear tower": "Multi-Gear Tower"}
-pretty = lambda n: PRETTY.get(n, n.title())
 PLAN_CATS = ("All", "Heroes", "Army", "Defences", "Guardians", "Traps", "Resources", "Other")
 
 
@@ -4816,14 +6888,14 @@ class PlannerTab(ttk.Frame):
         wrap.pack(fill="both", expand=True)
         cv = tk.Canvas(wrap, bg=CARD if width else BG, highlightthickness=0, **({"width": width} if width else {}))
         sb = ttk.Scrollbar(wrap, command=cv.yview)
-        inner = ttk.Frame(cv, style="Card.TFrame" if width else "TFrame")
+        inner = ttk.Frame(cv, style="Flat.TFrame" if width else "TFrame")
         inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
         win = cv.create_window(0, 0, anchor="nw", window=inner)
         cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
         cv.configure(yscrollcommand=sb.set)
         cv.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        wheel = lambda e: cv.yview_scroll(int(-e.delta / 120), "units")
+        wheel = lambda e: cv.yview_scroll(wheel_units(e), "units")
         cv.bind("<Enter>", lambda e: cv.bind_all("<MouseWheel>", wheel))
         cv.bind("<Leave>", lambda e: cv.unbind_all("<MouseWheel>"))
         inner.canvas = cv
@@ -4918,7 +6990,7 @@ class PlannerTab(ttk.Frame):
                         font=(UI_FONT, size, "bold" if bold else "normal"), justify="left", **kw)
 
     def _chip(self, parent, text, cmd):
-        c = tk.Label(parent, text=text, bg="#3a3a3a", fg=TEXT, font=(UI_FONT, 9, "bold"), padx=S(7), pady=S(3),
+        c = tk.Label(parent, text=text, bg=CARD_HI, fg=TEXT, font=(UI_FONT, 9, "bold"), padx=S(7), pady=S(3),
                      cursor="hand2")
         c.bind("<Button-1>", lambda e: cmd())
         return c
@@ -5043,7 +7115,7 @@ class PlannerTab(ttk.Frame):
                 cv.move(t, pad - x[0], y1 - y0 + S(12))
                 row[0] = line + y1 - y0 + S(12)
                 x0, y0, x1, y1 = cv.bbox(t)
-            r = cv.create_rectangle(x0 - S(7), y0 - S(3), x1 + S(7), y1 + S(3), fill="#3a3a3a", width=0)
+            r = cv.create_rectangle(x0 - S(7), y0 - S(3), x1 + S(7), y1 + S(3), fill=CARD_HI, width=0)
             cv.tag_lower(r, t)
             for item in (t, r):
                 cv.tag_bind(item, "<Button-1>", lambda ev: cmd())
@@ -5066,7 +7138,7 @@ class PlannerTab(ttk.Frame):
         if many:
             x[0] = cv.bbox(cv.create_text(pad, y + S(3), text="or level", anchor="nw", fill=MUTED,
                                           font=(UI_FONT, 9)))[2] + S(6)
-            sp = tk.Spinbox(cv, from_=cur + 1, to=mx, width=5, bg="#3a3a3a", fg=TEXT, buttonbackground=CARD,
+            sp = tk.Spinbox(cv, from_=cur + 1, to=mx, width=5, bg=CARD_HI, fg=TEXT, buttonbackground=CARD,
                             relief="flat", insertbackground=TEXT)
             x[0] = cv.bbox(cv.create_window(x[0], y, window=sp, anchor="nw"))[2] + S(6)
             chip("Set", lambda: self.add(k, min(mx, max(cur + 1, int(sp.get())))) if sp.get().isdigit() else None, y)
@@ -5084,8 +7156,8 @@ class PlannerTab(ttk.Frame):
                 continue
             for lv, (r, t) in c["chips"]:
                 on = want.get(k, 0) >= lv
-                c["frame"].itemconfigure(r, fill=BLUE if on else "#3a3a3a")
-                c["frame"].itemconfigure(t, fill="#0b1a2b" if on else TEXT)
+                c["frame"].itemconfigure(r, fill=GOLD if on else CARD_HI)
+                c["frame"].itemconfigure(t, fill="#1b1405" if on else TEXT)
             if c["x"] is not None:
                 for item in c["x"]:
                     c["frame"].itemconfigure(item, state="normal" if k in want else "hidden")
@@ -5214,6 +7286,7 @@ class App(tk.Tk):
         self.geometry(f"{min(S(1240), int(sw * .92))}x{min(S(800), int(sh * .85))}+{int(sw * .04)}+{int(sh * .03)}")
         self.minsize(min(S(1060), int(sw * .8)), min(S(680), int(sh * .7)))
         sv_ttk.set_theme("dark")
+        retheme(self)
         for name in tkfont.names(self):  # the theme sizes fonts in pixels; scale them for high-DPI screens
             f = tkfont.nametofont(name, self)
             if name.startswith("SunValley") and f.cget("size") < 0:
@@ -5227,18 +7300,31 @@ class App(tk.Tk):
         self.vision = Vision()
         self.recent = collections.deque(maxlen=10)
         self.phone, self.tunnel, self.public_url = None, None, ""
+        self._resume = None  # (when, mode): start again then - a pause / mode switch from the phone
         if not self.cfg["phone_view_key"]:
             self.cfg["phone_view_key"] = secrets.token_urlsafe(9)
             save_config(self.cfg)
+        if not (self.cfg["phone_view_enabled"] and self.cfg["public_link_enabled"]):
+            Tunnel.kill_saved()  # left running by an earlier start
         if self.cfg["phone_view_enabled"]:
             key, port = self.cfg["phone_view_key"], self.cfg["phone_view_port"]
             try:
-                self.phone = PhoneView(port, key)
+                self.phone = PhoneView(port, key, lambda cmd: self.emit("phone_cmd", cmd))
                 exe = cf_exe()
+                start = lambda: Tunnel(exe, port, lambda url: self.ui(lambda: self._public_url(url)))
                 if self.cfg["public_link_enabled"] and os.path.isfile(exe):
-                    self.tunnel = Tunnel(exe, port, lambda url: self.ui(lambda: self._public_url(url)))
-                else:
-                    Tunnel.kill_saved()
+                    self.tunnel = start()
+                elif self.cfg["public_link_enabled"]:  # Setup skipped, or antivirus removed it: fetch it now
+                    self.tunnel = True  # (the label says 'starting'; the real Tunnel once it's downloaded)
+
+                    def fetch():
+                        if get_cloudflared(exe):
+                            self.tunnel = start()
+                        else:
+                            self.tunnel = None
+                            self.ui(lambda: self.public_label.config(text="🌍  Anywhere link: off (see log)",
+                                                                    foreground=MUTED))
+                    threading.Thread(target=fetch, daemon=True).start()
             except OSError as e:
                 warn = f"Phone view couldn't start on port {self.cfg['phone_view_port']} ({e})."
         self._styles()
@@ -5249,6 +7335,8 @@ class App(tk.Tk):
         if warn:
             self.log(warn, "warn")
         self.bg(self._initial_connect)
+        if self.phone:
+            threading.Thread(target=self._idle_frames, daemon=True).start()
         if self.cfg.get("shortcuts_v") != APP_VERSION:  # after an update: shortcuts get the King icon
             def shortcuts():
                 if fix_shortcuts():
@@ -5304,16 +7392,15 @@ class App(tk.Tk):
         return f
 
     def text_widget(self, parent, height):
-        t = tk.Text(parent, height=height, bg="#141414", fg=TEXT, insertbackground=TEXT, relief="flat",
+        t = tk.Text(parent, height=height, bg=DEEP, fg=TEXT, insertbackground=TEXT, relief="flat",
                     font=("Cascadia Mono", 9) if "Cascadia Mono" in self.tk.call("font", "families")
                     else (MONO_FONT, 9), padx=S(10), pady=S(8), wrap="word", borderwidth=0, highlightthickness=0)
         for lvl, col in LEVEL_COLORS.items():
             t.tag_configure(lvl, foreground=col)
-        t.tag_configure("ts", foreground="#6b6b6b")
+        t.tag_configure("ts", foreground="#565e70")
         t.configure(state="disabled")
         return t
 
-    # --- layout ---
     # --- layout ---
     def ui_icon(self, name, size):
         """A Clash icon from wiki/ui/ (from the wiki) at that height, cached; None if missing."""
@@ -5344,14 +7431,19 @@ class App(tk.Tk):
         for page, label, icon in (("Dashboard", "Dashboard", "trophy"), ("Upgrade planner", "Upgrade planner", "builder"),
                                   ("Setup", "Setup", "hammer"), ("Settings", "Settings", "lab"),
                                   ("Log", "Activity log", "xp")):
-            row = tk.Frame(side, bg=SIDE, cursor="hand2", padx=S(12), pady=S(7))
+            row = tk.Frame(side, bg=SIDE, cursor="hand2", padx=S(0), pady=S(7))
             row.pack(fill="x", padx=S(8), pady=S(1))
+            mark = tk.Frame(row, bg=SIDE, width=S(3))
+            mark.pack(side="left", fill="y", padx=S(0, 9))
+            row._mark = mark
             ic = tk.Label(row, image=self.ui_icon(icon, S(26)), bg=SIDE, width=S(30))
             ic.pack(side="left")
             tx = tk.Label(row, text=label, bg=SIDE, fg=TEXT, font=(UI_FONT, 11), anchor="w")
             tx.pack(side="left", padx=S(10, 0))
             for w in (row, ic, tx):
                 w.bind("<Button-1>", lambda e, p=page: self.nb.select(self.tabs[p]))
+            row.bind("<Enter>", lambda e, p=page: self._nav_hover(p, True))
+            row.bind("<Leave>", lambda e, p=page: self._nav_hover(p, False))
             self.nav[page] = (row, ic, tx)
 
         foot = tk.Frame(side, bg=SIDE)
@@ -5368,10 +7460,10 @@ class App(tk.Tk):
             self.public_label = link("🌍  Anywhere link: starting…" if self.tunnel else "🌍  Anywhere link: off",
                                      lambda: self.public_url and self._copy(self.public_url, "Anywhere link"),
                                      BLUE if self.tunnel else MUTED)
-        link("🐞  Send debug report", lambda: self.send_report("sent by hand"))
+        link("🐞  Save debug report", self.save_report)
         link("🕘  Switch version", self.pick_version)
         link("⟳  Restart the app", self.restart_app)
-        tk.Frame(foot, bg="#2a2a2a", height=1).pack(fill="x", pady=S(10))
+        tk.Frame(foot, bg=LINE, height=1).pack(fill="x", pady=S(10))
         conn = tk.Frame(foot, bg=SIDE)
         conn.pack(fill="x")
         self.pill = tk.Label(conn, text="●  Connecting…", bg=SIDE, fg=AMBER, font=(UI_FONT, 10, "bold"))
@@ -5391,29 +7483,63 @@ class App(tk.Tk):
         main.pack(side="left", fill="both", expand=True)
         top = ttk.Frame(main, padding=S(20, 16, 20, 4))
         top.pack(fill="x")
-        self.start_btn = ttk.Button(top, text="▶  Start", style="Start.Accent.TButton", width=12,
-                                    command=lambda: self.toggle(self.mode_var.get()))
-        self.start_btn.pack(side="right", fill="y", padx=S(14, 0))
+        self.start_btn = Pill(top, "▶   Start", lambda: self.toggle(self.mode_var.get()), fill=GOLD, hover="#ffcf6e",
+                              fg="#1b1405", font=(self._font, 13, "bold"), padx=30, pady=14, radius=16)
+        self.start_btn.pack(side="right", anchor="n", padx=S(16, 0))
         modes = tk.Frame(top, bg=BG)
         modes.pack(side="left", fill="x", expand=True)
         self.mode_var = tk.StringVar(value=self.cfg.get("ui_mode") if self.cfg.get("ui_mode") in MODES else "farm")
+        # ('busy' - 'All Builders Busy' - was Farm & Upgrade with account switching off: falls back to 'farm')
         self.mode_cards = {}
-        for i, (m, (title, sub, icon)) in enumerate(MODES.items()):
-            modes.columnconfigure(i, weight=1, uniform="m")
-            card = tk.Frame(modes, bg=CARD, cursor="hand2", padx=S(6), pady=S(6), highlightthickness=S(2),
-                            highlightbackground=CARD, highlightcolor=CARD)
-            card.grid(row=0, column=i, sticky="nsew", padx=S(0 if i == 0 else 8, 0))
-            ic = tk.Label(card, image=self.ui_icon(icon, S(32)), bg=CARD)
-            ic.pack()
-            t = tk.Frame(card, bg=CARD)
-            t.pack(fill="x")
-            l1 = tk.Label(t, text=title, bg=CARD, fg=TEXT, font=(UI_FONT, 10, "bold"))
-            l1.pack()
-            l2 = tk.Label(t, text=sub, bg=CARD, fg=MUTED, font=(UI_FONT, 8))
-            l2.pack()
-            for w in (card, ic, t, l1, l2):
-                w.bind("<Button-1>", lambda e, m=m: self.pick_mode(m))
-            self.mode_cards[m] = card
+        for gi, (village, ms) in enumerate(VILLAGES):  # one row per village: its modes as pills
+            row = tk.Frame(modes, bg=BG)
+            row.pack(fill="x", pady=S(0 if gi == 0 else 6, 0))
+            tk.Label(row, text=village.upper(), bg=BG, fg=MUTED, font=(UI_FONT, 8, "bold"), width=13,
+                     anchor="w").pack(side="left")
+            for m in ms:
+                title, _, icon = MODES[m]
+                pill = Pill(row, title, lambda m=m: self.pick_mode(m), icon=self.ui_icon(icon, S(20)), fill=CARD,
+                            hover=CARD_HI, padx=11, pady=5, radius=12)
+                pill.pack(side="left", padx=S(0, 6))
+                self.mode_cards[m] = pill
+        self.mode_desc = tk.Label(modes, text="", bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w")
+        self.mode_desc.pack(fill="x", pady=S(6, 0))
+        # Farm & Upgrade's two choices, right where the mode is picked (same settings as on the Settings page)
+        self.opt_row, self.opt_vars = tk.Frame(modes, bg=BG), {}
+        for key, label, on, off in (
+                ("rotate_accounts", "Switch accounts when this one is all busy",
+                 "Account switching on: when every builder and the lab are busy, the next account takes over.",
+                 "Account switching off: stays on this account (keeps its builders busy, farming in between)."),
+                ("builder_base_enabled", "Visit the Builder Base",
+                 "Builder Base on: each account gets a visit (collect, cart, upgrades, daily stars).",
+                 "Builder Base off.")):
+            v = self.opt_vars[key] = tk.BooleanVar(value=bool(self.cfg[key]))
+
+            def flip(key=key, v=v, on=on, off=off):
+                self.cfg[key] = v.get()  # the running bot shares this dict: takes effect at once
+                if key in getattr(self, "svars", {}):
+                    self.svars[key][0].set(v.get())
+                save_config(self.cfg)
+                self.log(on if v.get() else off, "ok")
+            ttk.Checkbutton(self.opt_row, text=label, variable=v, command=flip,
+                            style="Bg.Switch.TCheckbutton").pack(side="left", padx=S(0, 18))
+        # which accounts take part in the rotation (Farm & Upgrade with switching, Fill & Switch)
+        self.rot_row = tk.Frame(modes, bg=BG)
+        self.rot_btn = ttk.Menubutton(self.rot_row, text="", style="TMenubutton")
+        self.rot_btn.pack(side="left")
+        self.rot_menu = tk.Menu(self.rot_btn, tearoff=False, bg=CARD2, fg=TEXT, activebackground=CARD_HI,
+                                activeforeground=TEXT, selectcolor=GOLD, bd=0, postcommand=self.fill_rot_menu)
+        self.rot_btn["menu"] = self.rot_menu
+        self.rot_vars = {}
+        self.fill_rot_menu()
+        # auto-tune: on/off right by the modes that attack at home, with what it's using and has learnt from
+        self.tune_row = tk.Frame(modes, bg=BG)
+        self.tune_var = tk.BooleanVar(value=bool(self.cfg["smart_farm"]))
+        ttk.Checkbutton(self.tune_row, text="Smart farming", variable=self.tune_var,
+                        command=self.flip_tune, style="Bg.Switch.TCheckbutton").pack(side="left")
+        self.tune_lbl = tk.Label(self.tune_row, bg=BG, font=(UI_FONT, 9, "bold"), anchor="w")
+        self.tune_lbl.pack(side="left", padx=S(10, 0))
+        self.show_tune()
         self.pick_mode(self.mode_var.get(), save=False)
 
         nb = self.nb = ttk.Notebook(main, style="Hidden.TNotebook")  # pages; the sidebar is the tab row
@@ -5429,21 +7555,109 @@ class App(tk.Tk):
         self._build_settings(tabs["Settings"])
         self._build_log(tabs["Log"])
 
+    def rotation(self):
+        """(saved accounts, the ones in the rotation)."""
+        accs = [a["sc"] for a in self.cfg.get("sc_accounts") or []]
+        picked = self.cfg.get("rotation_accounts")
+        nm = lambda x: re.sub(r"\W", "", x.lower())
+        return accs, [a for a in accs if picked is None or nm(a) in {nm(p) for p in picked}]
+
+    def set_rotation(self, picked, by=""):
+        accs, _ = self.rotation()
+        nm = lambda x: re.sub(r"\W", "", x.lower())
+        picked = [a for a in accs if nm(a) in {nm(p) for p in picked}]
+        self.cfg["rotation_accounts"] = None if len(picked) == len(accs) else picked  # None: everyone, new ones too
+        save_config(self.cfg)  # the running bot shares this dict: the next switch uses it
+        self.log(f"{by}Accounts in the rotation: " + (", ".join(picked) if picked else "none") + ".", "ok")
+        self.fill_rot_menu()
+
+    def fill_rot_menu(self):
+        accs, on = self.rotation()
+        self.rot_btn.config(text=f"👥  Accounts in rotation: {len(on)} of {len(accs)}" if accs
+                            else "👥  Accounts in rotation: read the list first")
+        m = self.rot_menu
+        m.delete(0, "end")
+        self.rot_vars = {}
+        games = {x["sc"]: x.get("game") for x in self.cfg.get("sc_accounts") or []}
+        for a in accs:
+            v = self.rot_vars[a] = tk.BooleanVar(value=a in on)
+            g = games.get(a)
+            m.add_checkbutton(label=f"{g}  ·  {a}" if g and g not in a else a, variable=v, command=lambda: self.set_rotation(
+                [x for x, vv in self.rot_vars.items() if vv.get()]))
+        if accs:
+            m.add_separator()
+            m.add_command(label="Select all", command=lambda: self.set_rotation(accs))
+        m.add_command(label="↻  Rescan accounts", command=lambda: self.phone_cmd({"action": "load_accounts"}))
+
+    def tune_text(self):
+        """'ON · attacks bases worth 1.2M+ · ...' / 'OFF · ...' - also on the phone."""
+        c = self.cfg
+        if not c["smart_farm"]:
+            short = lambda v: f"{v / 1e6:.2f}".rstrip("0").rstrip(".") + "M" if v >= 1e6 else f"{v / 1e3:.0f}k"
+            skip = "attacks every base" if c["loot_force_attack"] else \
+                f"skip below {short(max(c['loot_gold_threshold'], c['loot_elixir_threshold']))}"
+            return f"OFF · {skip} · surrender at {c['surrender_damage_threshold']:.0f}% (your own settings)"
+        try:
+            mt = os.path.getmtime(ATTACK_LOG)
+        except OSError:
+            mt = None
+        if getattr(self, "_tune_mt", 0) != mt:  # (the attack log is only re-read when it changes)
+            recs = load_attacks()[-400:] if mt else []
+            acc = getattr(self.bot, "_last_name", None) if self.bot else None
+            mine = [r for r in recs if r.get("account") == acc]
+            self._tune_mt, self._tune_m = mt, farm_model(mine if len(mine) >= 5 else recs)
+        return smart_text(self._tune_m)
+
+    def show_tune(self):
+        on = bool(self.cfg["smart_farm"])
+        if self.tune_var.get() != on:
+            self.tune_var.set(on)
+        self.tune_lbl.config(text=("🧠  " if on else "") + self.tune_text(), fg=GOLD if on else MUTED)
+
+    def flip_tune(self):
+        self.cfg["smart_farm"] = self.tune_var.get()  # the running bot shares this dict: takes effect at once
+        if "smart_farm" in getattr(self, "svars", {}):
+            self.load_settings_vars(["smart_farm"])
+        save_config(self.cfg)
+        self.log("Smart farming on: each base is attacked or skipped, and each battle left, by what brings the most "
+                 "loot per hour on your own attacks." if self.cfg["smart_farm"] else
+                 "Smart farming off: your own skip amounts and surrender % are used.", "ok")
+        self.show_tune()
+
+    def set_start(self, state):
+        """The big button: Start (gold) / Stop (red) / Stopping... (greyed, not clickable)."""
+        text, fill, hover, fg = {"start": ("▶   Start", GOLD, "#ffcf6e", "#1b1405"),
+                                 "stop": ("■   Stop", "#e5534b", "#f06a62", "#ffffff"),
+                                 "stopping": ("Stopping…", CARD_HI, CARD_HI, MUTED)}[state]
+        self.start_btn.set(text=text, fill=fill, hover=hover, fg=fg, enabled=state != "stopping")
+
     def pick_mode(self, m, save=True):
         if self.thread:  # can't change mode while running
             return
         self.mode_var.set(m)
         for k, card in self.mode_cards.items():
-            on = k == m
-            card.config(highlightbackground=BLUE if on else CARD, highlightcolor=BLUE if on else CARD)
-        self.start_btn.config(text="▶  Start")
+            card.select(k == m)
+        self.mode_desc.config(text=f"{mode_name(m)}  —  {MODES[m][1]}")
+        if m == "farm":
+            self.opt_row.pack(fill="x", pady=S(6, 0))
+        else:
+            self.opt_row.pack_forget()
+        if m in ("farm", "loot_rotate"):
+            self.rot_row.pack(fill="x", pady=S(6, 0))
+        else:
+            self.rot_row.pack_forget()
+        if not m.startswith("bb_"):  # the modes that attack at home
+            self.tune_row.pack(fill="x", pady=S(6, 0))
+        else:
+            self.tune_row.pack_forget()
+        self.set_start("start")
         if save and self.cfg.get("ui_mode") != m:
             self.cfg["ui_mode"] = m
             save_config(self.cfg)
 
     def _build_dashboard(self, tab):
-        tab.columnconfigure(0, weight=3)
-        tab.columnconfigure(1, weight=2)
+        tab.columnconfigure(0, weight=1, uniform="dash")  # uniform: the live view keeps its half whatever the
+        tab.columnconfigure(1, weight=1, uniform="dash")  # numbers on the right need
         tab.rowconfigure(1, weight=1, minsize=S(200))  # the live view never gets squeezed out
         stats = ttk.Frame(tab)
         stats.grid(row=0, column=0, columnspan=2, sticky="ew", pady=S(0, 10))
@@ -5453,35 +7667,27 @@ class App(tk.Tk):
                                                 ("upgrades", "Upgrades", "hammer"), ("switches", "Switches", "builder_icon"),
                                                 ("recoveries", "Restarts", "battlemachine"), ("errors", "Errors", None)]):
             stats.columnconfigure(i, weight=1, uniform="s")
-            c = tk.Frame(stats, bg=CARD, padx=S(12), pady=S(8))
+            c = ttk.Frame(stats, style="Card.TFrame", padding=S(12, 9, 10, 9))
             c.grid(row=0, column=i, sticky="nsew", padx=S(0 if i == 0 else 6, 0))
-            t = c
-            hd = tk.Frame(c, bg=CARD)
-            hd.pack(anchor="w")
+            tk.Label(c, text=title.upper(), bg=CARD, fg=MUTED, font=(UI_FONT, 7, "bold")).pack(anchor="w")
+            v = tk.Frame(c, bg=CARD)
+            v.pack(anchor="w", pady=S(2, 0))
             if icon:
-                tk.Label(hd, image=self.ui_icon(icon, S(20)), bg=CARD).pack(side="left", padx=S(0, 5))
-            tk.Label(hd, text=title.upper(), bg=CARD, fg=MUTED, font=(UI_FONT, 8, "bold")).pack(side="left")
-            self.stat_labels[key] = tk.Label(t, text="0" if key != "runtime" else "—", bg=CARD, fg=TEXT,
-                                             font=(self._font, 17, "bold"))
-            self.stat_labels[key].pack(anchor="w")
+                tk.Label(v, image=self.ui_icon(icon, S(22)), bg=CARD).pack(side="left", padx=S(0, 6))
+            self.stat_labels[key] = tk.Label(v, text="0" if key != "runtime" else "—", bg=CARD,
+                                             fg=RED if key == "errors" else TEXT, font=(self._font, 16, "bold"))
+            self.stat_labels[key].pack(side="left")
 
         live = self.card(tab, "Live view", row=1, column=0, padx=S(0, 6))
-        top = ttk.Frame(live, style="Card.TFrame")
+        top = ttk.Frame(live, style="Flat.TFrame")
         top.pack(fill="x", pady=S(0, 8))
+        self.dot = tk.Canvas(top, width=S(14), height=S(14), bg=CARD, highlightthickness=0)
+        self.dot_id = self.dot.create_oval(S(2), S(2), S(12), S(12), fill=MUTED, width=0)
+        self.dot.pack(side="left", padx=S(0, 8))
         self.state_label = ttk.Label(top, text="Idle", style="Big.TLabel", foreground=MUTED)
         self.state_label.pack(side="left")
-        self.bb_var = tk.BooleanVar(value=bool(self.cfg["builder_base_enabled"]))
-
-        def bb_toggled():
-            self.cfg["builder_base_enabled"] = self.bb_var.get()  # the running bot shares this dict: live
-            if "builder_base_enabled" in getattr(self, "svars", {}):
-                self.svars["builder_base_enabled"][0].set(self.bb_var.get())
-            save_config(self.cfg)
-            self.log("Builder Base " + ("on: each account gets a visit (collect, cart, upgrades, daily stars)."
-                                        if self.bb_var.get() else "off."), "ok")
-        ttk.Checkbutton(top, text="Full farm visits the Builder Base", variable=self.bb_var, command=bb_toggled,
-                        style="Switch.TCheckbutton").pack(side="right")
-        self.preview = tk.Canvas(live, bg="#141414", highlightthickness=0, height=S(240))
+        self._pulse()
+        self.preview = tk.Canvas(live, bg=DEEP, highlightthickness=0, height=S(240))
         self.preview.pack(fill="both", expand=True)
         self.preview.create_text(10, 10, anchor="nw", text="The emulator screen appears here while farming.",
                                  fill=MUTED, font=(UI_FONT, 10), tags="hint")
@@ -5511,24 +7717,24 @@ class App(tk.Tk):
         for i, (key, col, icon) in enumerate([("gold", GOLD, "gold"), ("elixir", PINK, "elixir"),
                                               ("dark", "#b9a3ff", "dark")]):
             rates.columnconfigure(i, weight=1, uniform="rt")
-            cell = self.rate_cells[key] = tk.Frame(rates, bg="#232323", padx=S(10), pady=S(8))
+            cell = self.rate_cells[key] = ttk.Frame(rates, style="Tile.TFrame", padding=S(10, 8))
             cell.grid(row=0, column=i, sticky="nsew", padx=S(0 if i == 0 else 6, 0))
-            self.rate_icons[key] = tk.Label(cell, image=self.ui_icon(icon, S(30)), bg="#232323")
+            self.rate_icons[key] = tk.Label(cell, image=self.ui_icon(icon, S(24)), bg=CARD2)
             self.rate_icons[key].pack(side="left", padx=S(0, 8))
-            t = tk.Frame(cell, bg="#232323")
+            t = tk.Frame(cell, bg=CARD2)
             t.pack(side="left")
-            per = tk.Label(t, text="—", bg="#232323", fg=col, font=(self._font, 15, "bold"))
+            per = tk.Label(t, text="—", bg=CARD2, fg=col, font=(self._font, 12, "bold"))
             per.pack(anchor="w")
-            tot = tk.Label(t, text="per hour", bg="#232323", fg=MUTED, font=(UI_FONT, 9))
+            tot = tk.Label(t, text="per hour", bg=CARD2, fg=MUTED, font=(UI_FONT, 8))
             tot.pack(anchor="w")
             self.rate_labels[key] = (per, tot)
         self.acc_box = tk.Frame(lc, bg=CARD)  # one line per account
         self.acc_box.pack(fill="both", expand=True, pady=S(10, 0))
         self.render_loot()
-        wc = self.card(tab, "Walls", row=2, column=0, padx=S(0, 6), pady=S(12, 0))
-        self.walls_cv = tk.Canvas(wc, bg=CARD, highlightthickness=0, height=S(40))
-        self.walls_cv.pack(fill="x")
-        self.walls_cv.bind("<Configure>", lambda e: self.render_walls())
+        lc = self.card(tab, "Lifetime loot", row=2, column=0, padx=S(0, 6), pady=S(12, 0))
+        self.life_box = tk.Frame(lc, bg=CARD)
+        self.life_box.pack(fill="x")
+        self.render_lifetime()
         act = self.card(tab, "Activity", row=2, column=1, padx=S(6, 0), pady=S(12, 0))
         self.mini_log = self.text_widget(act, 5)
         self.mini_log.pack(fill="both", expand=True)
@@ -5550,7 +7756,7 @@ class App(tk.Tk):
         bar = ttk.Frame(tab)
         bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=S(0, 10))
         ttk.Label(bar, text="Put the game on the right screen, select a row, then Capture.",
-                  style="Muted.TLabel").pack(side="left")
+                  style="BgMuted.TLabel").pack(side="left")
         ttk.Button(bar, text="Run setup check", style="Accent.TButton",
                    command=lambda: self.bg(self.setup_check)).pack(side="right")
         tools = ttk.Menubutton(bar, text="🧰  Tools")
@@ -5583,7 +7789,7 @@ class App(tk.Tk):
         c = self.card(lcol, "Buttons", row=0, column=0, pady=S(0, 12))
         self.btn_tree = self._tree(c, ("Button", "Status", "Match"), (250, 110, 70), len(BUTTONS))
         self.btn_tree.pack(fill="x")
-        row = ttk.Frame(c, style="Card.TFrame")
+        row = ttk.Frame(c, style="Flat.TFrame")
         row.pack(fill="x", pady=S(10, 0))
         ttk.Button(row, text="Capture", style="Accent.TButton", command=self.capture_button).pack(side="left")
         ttk.Button(row, text="Test match", command=self.test_button).pack(side="left", padx=S(8))
@@ -5591,7 +7797,7 @@ class App(tk.Tk):
         c = self.card(rcol, "Text regions (OCR)", row=0, column=0, pady=S(0, 12))
         self.ocr_tree = self._tree(c, ("Region", "Status", "Last read"), (210, 100, 110), len(OCR_REGIONS))
         self.ocr_tree.pack(fill="x")
-        row = ttk.Frame(c, style="Card.TFrame")
+        row = ttk.Frame(c, style="Flat.TFrame")
         row.pack(fill="x", pady=S(10, 0))
         ttk.Button(row, text="Capture", style="Accent.TButton", command=self.capture_region).pack(side="left")
         ttk.Button(row, text="Test read", command=self.test_region).pack(side="left", padx=S(8))
@@ -5604,8 +7810,10 @@ class App(tk.Tk):
         ttk.Button(row, text="Capture", style="Accent.TButton", command=self.capture_point).pack(side="left")
         ttk.Button(row, text="Set troop line",
                    command=lambda: self.with_screenshot(lambda f: DropLinePicker(self, f))).pack(side="left", padx=S(8))
+        ttk.Button(row, text="Set troop line 2", command=lambda: self.with_screenshot(lambda f: DropLinePicker(
+            self, f, "deploy_line_2", "Second troop"))).pack(side="left")
         ttk.Button(row, text="Set spell line", command=lambda: self.with_screenshot(lambda f: DropLinePicker(
-            self, f, ("spell_point", "spell_line_end"), "Spell"))).pack(side="left")
+            self, f, "spell_line", "Spell"))).pack(side="left", padx=S(8))
         ttk.Button(row, text="Set Builder Base drop points", command=lambda: self.with_screenshot(
             lambda f: BuilderDropPicker(self, f))).pack(side="left", padx=S(8))
 
@@ -5652,7 +7860,7 @@ class App(tk.Tk):
         win = canvas.create_window((0, 0), window=inner, anchor="nw")
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
         canvas.configure(yscrollcommand=sb.set)
-        wheel = lambda e: canvas.yview_scroll(-int(e.delta / 120), "units")
+        wheel = lambda e: canvas.yview_scroll(wheel_units(e), "units")
         canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", wheel))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
         sb.pack(side="right", fill="y")
@@ -5664,7 +7872,7 @@ class App(tk.Tk):
         foot.pack(side="bottom", fill="x", pady=S(10, 0))
         ttk.Button(foot, text="Save settings", style="Accent.TButton", command=self.save_settings).pack(side="right")
         ttk.Button(foot, text="Discard changes", command=self.load_settings_vars).pack(side="right", padx=S(8))
-        ttk.Label(foot, text="Changes apply immediately, even while farming.", style="Muted.TLabel").pack(side="left")
+        ttk.Label(foot, text="Changes apply immediately, even while farming.", style="BgMuted.TLabel").pack(side="left")
         area = self._scroll_area(tab)
         area.columnconfigure(0, weight=1)
         self.svars = {}
@@ -5698,8 +7906,9 @@ class App(tk.Tk):
             c.columnconfigure(1, weight=1)
             ttk.Label(c, text=group, style="Big.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
             if blurb:
-                ttk.Label(c, text=blurb, style="Muted.TLabel", wraplength=S(470)).grid(
-                    row=1, column=0, columnspan=2, sticky="w", pady=S(0, 8))
+                bl = ttk.Label(c, text=blurb, style="Muted.TLabel", wraplength=S(400))
+                bl.grid(row=1, column=0, columnspan=2, sticky="w", pady=S(0, 8))
+                c.bind("<Configure>", lambda e, bl=bl: bl.config(wraplength=max(S(200), e.width - S(40))), add="+")
             for r, (key, label, kind) in enumerate(fields, start=2):
                 if kind is bool:
                     v = tk.BooleanVar()
@@ -5740,18 +7949,23 @@ class App(tk.Tk):
                 kind, data = self.q.get_nowait()
                 if kind == "log":
                     self._append_log(*data)
-                    if data[0] == "err" and time.time() - getattr(self, "_report_t", 0) > 900:
-                        self.send_report(f"error: {data[1][:300]}", auto=True)
+                    if data[0] == "err" and self.cfg.get("discord_webhook") and (
+                            time.time() - getattr(self, "_report_t", 0) > 900):
+                        self.save_report(f"error: {data[1][:300]}", auto=True)
                 elif kind == "state":
                     col = RED if data == "Recovering" else MUTED if data in ("Stopped", "Idle") else GREEN
                     self.state_label.config(text=data, foreground=col)
+                    self._dot_col = col
                 elif kind == "stats":
                     for k, v in data.items():
-                        self.stat_labels[k].config(text=f"{v:,}")
+                        if k in self.stat_labels:
+                            self.count_to(self.stat_labels[k], v)
                 elif kind == "frame":
                     frame = data
                 elif kind == "device":
                     self._set_pill(data)
+                elif kind == "phone_cmd":
+                    self.phone_cmd(data)
                 elif kind == "devices":
                     self.dev_combo["values"] = data
                     if self.adb.device in data:
@@ -5769,8 +7983,17 @@ class App(tk.Tk):
                         self.res_labels[k].config(text="?" if v is None else f"{v:,}")
                 elif kind == "call":
                     data()
+                elif kind == "accounts":
+                    self.fill_rot_menu()
+                elif kind == "settings":  # auto-tune changed these
+                    if getattr(self, "svars", None):
+                        self.load_settings_vars(data)
+                    self.show_tune()
+                elif kind == "smart":
+                    self.show_tune()
+                elif kind == "lifetime":
+                    self.render_lifetime()
                 elif kind == "scan":
-                    self.render_walls()
                     p = getattr(self, "planner", None)
                     if p is not None and p.winfo_exists():
                         p.refresh()
@@ -5794,14 +8017,31 @@ class App(tk.Tk):
         if self.started_at and time.time() - getattr(self, "_loot_t", 0) > 5:  # keep the /hr rates current
             self._loot_t = time.time()
             self.render_loot()
-        if self.phone:
+        if self.phone and time.time() - getattr(self, "_st_t", 0) >= 1:
+            self._st_t = time.time()
             st = {k: lbl.cget("text") for k, lbl in {**self.stat_labels, **self.res_labels}.items()}
             st["battery"] = self.batt_label.cget("text").replace("🔋 ", "") or "-"
             st["loot"] = getattr(self, "loot_view", [])
             st["rates"] = {k: [a.cget("text"), b.cget("text")] for k, (a, b) in self.rate_labels.items()}
-            st["walls_view"] = getattr(self, "walls_view", [])
+            st["lifetime"] = self.lifetime_view()
+            st["running"] = bool(self.thread)
+            st["mode_key"] = self.bot.mode if self.bot else self.mode_var.get()
+            st["modes"] = [[v, [[k, MODES[k][0]] for k in ms]] for v, ms in VILLAGES]
+            st["options"] = {k: bool(self.cfg[k]) for k in PHONE_OPTIONS}
+            st["settings"] = [[g, [[k, label, "bool" if kind is bool else "choice" if isinstance(kind, tuple) else
+                                    "num", self.cfg[k], list(kind) if isinstance(kind, tuple) else None]
+                                   for k, label, kind in fs if k in PHONE_SETTINGS]] for g, _, fs in SETTINGS
+                              if any(k in PHONE_SETTINGS for k, _, _ in fs)]
+            st["rotation"] = self.rotation()[1]
+            st["tune"] = self.tune_text()
+            self.show_tune()
+            st["resume_in"] = max(0, int(self._resume[0] - time.time())) if self._resume else 0
+            st["accounts"] = [[a["sc"], (f"{a['game']} · {a['sc']}" if a.get("game") and a["game"] not in a["sc"]
+                                         else a["sc"])
+                               + (f" (TH{a['th']})" if a.get("th") else "")] for a in self.cfg.get("sc_accounts") or []]
+            st["current_acc"] = getattr(self.bot, "_cur_sc", None) if self.bot else None
             st["bb"] = self.bb_view
-            st["mode"] = MODES[self.bot.mode if self.bot else self.mode_var.get()][0]
+            st["mode"] = mode_name(self.bot.mode if self.bot else self.mode_var.get())
             st.update(state=self.state_label.cget("text"), log=list(self.recent))
             self.phone.status = st
         if self.started_at:
@@ -5810,8 +8050,10 @@ class App(tk.Tk):
         if self.thread and not self.thread.is_alive():
             self.thread = self.bot = None
             self.started_at = None
-            self.start_btn.config(state="normal")
             self.pick_mode(self.mode_var.get(), save=False)
+        if self._resume and not self.thread and time.time() >= self._resume[0]:  # end of a phone pause / switch
+            mode, self._resume = self._resume[1], None
+            self.start_bot(mode, "phone")
 
     def _append_log(self, level, msg):
         ts = time.strftime("%H:%M:%S ")
@@ -5837,9 +8079,17 @@ class App(tk.Tk):
         s = min(cw / w, ch / h)
         img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).resize(
             (max(1, int(w * s)), max(1, int(h * s))), Image.BILINEAR)
-        self._photo = ImageTk.PhotoImage(img)
-        self.preview.delete("all")
-        self.preview.create_image(cw // 2, ch // 2, image=self._photo)
+        prev, self._prev_img = getattr(self, "_prev_img", None), img
+        if getattr(self, "_xfade", None):
+            self.after_cancel(self._xfade)
+
+        def show(i=1, n=4):  # a quick crossfade from the last frame (same size only)
+            pic = Image.blend(prev, img, i / n) if prev is not None and prev.size == img.size and i < n else img
+            self._photo = ImageTk.PhotoImage(pic)
+            self.preview.delete("all")
+            self.preview.create_image(cw // 2, ch // 2, image=self._photo)
+            self._xfade = self.after(40, show, i + 1) if i < n and prev is not None and prev.size == img.size else None
+        show()
 
     def _copy(self, text, what):
         self.clipboard_clear()
@@ -5862,6 +8112,8 @@ class App(tk.Tk):
     def announce(self, text):
         """Post the link to Discord and keep at it - every minute for up to an hour (PC just woke up, network or
         Discord down...) - saying in the log whether it got there. A newer message replaces one still waiting."""
+        if not self.cfg.get("discord_webhook"):
+            return
         self._announce_id = getattr(self, "_announce_id", 0) + 1
         my = self._announce_id
 
@@ -5869,12 +8121,15 @@ class App(tk.Tk):
             for i in range(60):
                 if my != self._announce_id:
                     return  # superseded by a newer link / start message
-                if post_discord(self.cfg, text):
+                sent = post_discord(self.cfg, text)
+                if sent:
                     return self.log("Anywhere link sent to Discord.", "ok")
+                if sent is None:  # refused for good (webhook deleted): trying again can't help
+                    return self.log("Discord refused the Anywhere link - check discord_webhook in config.json.", "warn")
                 if i == 0:
                     self.log("Couldn't reach Discord to send the Anywhere link - retrying every minute.", "warn")
                 time.sleep(60)
-            self.log("Gave up sending the Anywhere link to Discord after an hour (check the webhook in Settings).",
+            self.log("Gave up sending the Anywhere link to Discord after an hour (check discord_webhook in config.json).",
                      "warn")
         threading.Thread(target=work, daemon=True).start()
 
@@ -5883,13 +8138,9 @@ class App(tk.Tk):
 
     # --- device ---
     def _initial_connect(self):
-        devs = self.adb.devices()
-        target = self.cfg["auto_connect_target"]
-        if not devs and target:
-            self.log(f"adb connect {target}: {self.adb.connect(target)}")
-            devs = self.adb.devices()
-        if devs and self.adb.device not in devs:
-            self.adb.device = self.cfg["device"] if self.cfg["device"] in devs else devs[0]
+        devs, notes = find_device(self.adb, self.cfg)
+        for n in notes:
+            self.log(n, "warn" if not devs else "info")
         self.emit("devices", devs)
         self.emit("device", bool(devs) and self.adb.ready())
         self.log(f"Devices: {', '.join(devs) or 'none - is the emulator running with ADB enabled?'}",
@@ -5904,7 +8155,7 @@ class App(tk.Tk):
     # --- start / stop ---
     def missing_setup(self):
         c = self.cfg
-        miss = [f"Button: {d}" for n, d in BUTTONS if n in REQUIRED_BUTTONS and not os.path.exists(tpath(n))]
+        miss = [f"Button: {d}" for n, d in BUTTONS if n in REQUIRED_BUTTONS and not has_template(n)]
         need = ["damage_percent_region"] + ([] if c["loot_force_attack"] else ["loot_gold_region",
                                                                               "loot_elixir_region"])
         miss += [f"Text region: {d}" for n, d in OCR_REGIONS if n in need and n not in c["ocr_regions"]]
@@ -5913,9 +8164,10 @@ class App(tk.Tk):
         return miss
 
     def toggle(self, mode="farm"):
+        self._resume = None  # the PC's own Start / Stop overrides a pause set from the phone
         if self.thread:
             self.bot.stop_evt.set()
-            self.start_btn.config(text="Stopping…", state="disabled")
+            self.set_start("stopping")
             return
         miss = self.missing_setup()
         if miss:
@@ -5930,6 +8182,16 @@ class App(tk.Tk):
                 return
             self.cfg["line_view"] = 2
             save_config(self.cfg)
+        self.start_bot(mode)
+
+    def start_bot(self, mode, by=None):
+        """Start farming in `mode` (setup already checked). by='phone': from the live view - no dialogs."""
+        if by:
+            miss = self.missing_setup()
+            if miss:
+                return self.log("📱 Phone: can't start - finish Setup first (" + "; ".join(miss) + ").", "warn")
+            self.pick_mode(mode, save=False)
+            self.log(f"📱 Phone: start ({mode_name(mode)}).", "ok")
         self.reset_dashboard()
         self.bot = Bot(self.cfg, self.adb, self.emit, mode)
         self.thread = threading.Thread(target=self.bot.run, daemon=True)
@@ -5938,10 +8200,95 @@ class App(tk.Tk):
         if self.public_url:  # the start-up post can be missed (PC asleep, network not up yet): send it again
             url = self.public_url
             self.announce(f"▶️ Farming started on **{host_name()}**\n{url}")
-        self.start_btn.config(text="■  Stop")
+        self.set_start("stop")
         for k, card in self.mode_cards.items():
-            if k != mode:
-                card.config(highlightbackground=CARD)
+            card.select(k == mode)
+
+    def _idle_frames(self):
+        """While the bot is stopped (it sends its own frames when running) and someone has the phone view open:
+        a fresh game screenshot every 2 s, so the live view isn't blank."""
+        while True:
+            time.sleep(2)
+            if self.thread or time.time() - self.phone.last_seen > 20:
+                continue
+            try:
+                self.emit("frame", self.adb.screenshot())
+            except Exception:
+                time.sleep(8)  # emulator not up: don't hammer adb
+
+    def phone_cmd(self, c):
+        """A button on the live view: start (a mode) / stop / pause N minutes / restart the game."""
+        a, mode = c.get("action"), c.get("mode") if c.get("mode") in MODES else self.mode_var.get()
+        running = bool(self.thread)
+        if a == "start":
+            if running and self.bot and self.bot.mode == mode:
+                return self.log("📱 Phone: already farming.")
+            self._resume = (time.time(), mode)  # starts as soon as the bot is stopped (now, if it isn't running)
+            if running:
+                self.log(f"📱 Phone: switching to {mode_name(mode)}.", "ok")
+                self.bot.stop_evt.set()
+        elif a == "stop":
+            self._resume = None
+            if running:
+                self.log("📱 Phone: stop.", "ok")
+                self.bot.stop_evt.set()
+        elif a == "pause":
+            mins = max(5, min(int(c.get("minutes") or 30), 720))
+            self._resume = (time.time() + mins * 60, self.bot.mode if self.bot else mode)
+            self.log(f"📱 Phone: pause for {mins} min.", "ok")
+            if running:
+                self.bot.stop_evt.set()
+        elif a == "load_accounts":
+            self.log("📱 Phone: reading the account list.", "ok")
+            if running:
+                self.bot.list_req = True  # at the next village screen
+            else:
+                self.bg(lambda: Bot(self.cfg, self.adb, self.emit, mode).read_accounts())
+        elif a == "switch_account":
+            sc = c.get("account")
+            nm = lambda x: re.sub(r"\W", "", (x or "").lower())
+            if not isinstance(sc, str) or nm(sc) not in [nm(x["sc"]) for x in self.cfg.get("sc_accounts") or []]:
+                return self.log("📱 Phone: switch - that account isn't on the saved list.", "warn")
+            self.log(f"📱 Phone: switch to {sc} (at the next village screen).", "ok")
+            if not running:
+                self._resume = None
+                self.start_bot(mode, "phone")
+            if self.bot:
+                self.bot.switch_req = sc
+        elif a == "set_rotation":
+            picked = c.get("accounts")
+            if not isinstance(picked, list) or not all(isinstance(x, str) for x in picked):
+                return self.log("📱 Phone: rotation - that list isn't valid.", "warn")
+            self.set_rotation(picked, "📱 Phone: ")
+        elif a == "set_option":
+            key, val = c.get("key"), phone_value(c.get("key"), c.get("value"))
+            if val is None:
+                return self.log("📱 Phone: that setting can't be changed from the phone.", "warn")
+            self.cfg[key] = val  # the running bot shares this dict: takes effect at once
+            if key in self.opt_vars:
+                self.opt_vars[key].set(val)
+            if key in getattr(self, "svars", {}):
+                self.load_settings_vars([key])
+            save_config(self.cfg)
+            self.log(f"📱 Phone: {SETTING_KIND[key][0]} - " + ("on" if val is True else "off" if val is False else
+                                                              f"{val:,}" if isinstance(val, int) else str(val)) + ".",
+                     "ok")
+        elif a == "scan_upgrades":
+            self.log("📱 Phone: scan this account's upgrades" + (" (at the next village screen)." if running else "."),
+                     "ok")
+            if running:
+                self.bot.scan_req = True
+            else:
+                def scan():
+                    acc, _ = Bot(self.cfg, self.adb, self.emit).scan_now()
+                    self.log(f"Upgrade planner: {acc} scanned.", "ok")
+                self.bg(scan)
+        elif a == "restart_game":
+            if running:
+                self.log("📱 Phone: restart the game.", "ok")
+                self.bot.relaunch_req = True
+            else:
+                self.log("📱 Phone: restart the game - the bot isn't running.", "warn")
 
     def res_icon(self, k):
         """'gold' -> 'bgold' etc. while the bot is on the Builder Base."""
@@ -5956,7 +8303,7 @@ class App(tk.Tk):
             lbl.config(image=self.ui_icon(self.res_icon(k), S(32)))
         self.res_card_title.config(text="BUILDER BASE STORAGE" if bb else "YOUR STORAGE")
         for k, lbl in self.rate_icons.items():
-            lbl.config(image=self.ui_icon(self.res_icon(k), S(30)))
+            lbl.config(image=self.ui_icon(self.res_icon(k), S(24)))
         self.rate_cells["dark"].master.columnconfigure(2, weight=0 if bb else 1, uniform="" if bb else "rt")
         self.rate_cells["dark"].grid_remove() if bb else self.rate_cells["dark"].grid()
         self.render_loot()
@@ -5976,7 +8323,7 @@ class App(tk.Tk):
         for i, key in enumerate(("gold", "elixir", "dark")):
             per, total = self.rate_labels[key]
             per.config(text=f"{rate(tot[i])} / h" if hrs and rows else "—")
-            total.config(text=f"{short(tot[i])} this session" if rows else "per hour")
+            total.config(text=f"{short(tot[i])} total" if rows else "per hour")
         for w in self.acc_box.winfo_children():
             w.destroy()
         if not rows:
@@ -5993,72 +8340,32 @@ class App(tk.Tk):
                 tk.Label(row, image=self.ui_icon(self.res_icon(icon), S(18)), bg=CARD).pack(side="left", padx=S(10, 3))
                 tk.Label(row, text=str(v) if icon == "king" else short(v), bg=CARD, fg=col,
                          font=(UI_FONT, 10, "bold")).pack(side="left")
-        if hrs and hrs >= 0.05 and rows:  # from the first attack (~3 min): rough, sharpens as the session goes
-            self.cfg["loot_rate"] = int(sum(r[0] + r[1] for r in rows.values()) / hrs)
-            self.render_walls()
 
-    def render_walls(self):
-        """Per account: a bar of its walls by level (green = max for its Town Hall), what's left to pay and how
-        long that is at the farming rate."""
-        cv = self.walls_cv
-        cv.delete("all")
-        W = max(cv.winfo_width(), S(300))
-        rate = self.cfg.get("loot_rate")
-        short = lambda v: f"{v / 1e9:.2f}B" if v >= 1e9 else f"{v / 1e6:.1f}M" if v >= 1e6 else f"{v / 1e3:.0f}k"
-        if not hasattr(self, "_wall_icon"):
-            try:
-                im = Image.open(os.path.join(WIKI_DIR, wiki_data()["home:wall"]["icon"])).convert("RGBA")
-                im.thumbnail((S(34), S(34)))
-                self._wall_icon = ImageTk.PhotoImage(im)
-            except Exception:
-                self._wall_icon = None
-        tagged = set((self.cfg.get("account_tags") or {}).values())
-        y, views = 0, []
-        self.walls_view = views  # the phone page shows the same lines
-        for acc, bases in sorted((self.cfg.get("scans") or {}).items()):
-            if tagged and acc not in tagged and difflib.get_close_matches(acc, tagged, 1, 0.75):
-                continue
-            sd = bases.get("home") or {}
-            counts, mx, todo, cost = walls_left(sd)
-            if not counts:
-                continue
-            total, x0 = sum(counts.values()), S(46)
-            if self._wall_icon:
-                cv.create_image(0, y + S(2), image=self._wall_icon, anchor="nw")
-            cv.create_text(x0, y, anchor="nw", fill=TEXT, font=(UI_FONT, 10, "bold"),
-                           text=f"{acc}   ·   Town Hall {sd.get('hall') or '?'}")
-            by, bh, x = y + S(24), S(16), x0
-            for lvl in sorted(counts):
-                w = (W - x0 - S(4)) * counts[lvl] / total
-                f = max(0.0, min(1.0, (lvl - (mx or lvl) + 6) / 6))  # older levels redder, nearly-max amber
-                col = GREEN if mx and lvl >= mx else "#%02x%02x%02x" % (int(0xff - 0x1a * f), int(0x6b + 0x49 * f),
-                                                                         int(0x6b - 0x17 * f))
-                cv.create_rectangle(x, by, x + w, by + bh, fill=col, width=0)
-                if w > S(26):
-                    cv.create_text(x + w / 2, by + bh / 2, text=str(lvl), fill="#111", font=(UI_FONT, 8, "bold"))
-                x += w
-            hours = lambda v: f"≈ {v / rate:,.1f} h of farming" if rate else "start farming to estimate the hours"
-            if todo:  # headline: the next step - every wall at the lowest level up one level
-                low = min(counts)
-                n_low, step = counts[low], wiki_data()["home:wall"]["levels"][low]["cost"]
-                text = f"Next: {n_low} walls → level {low + 1}   ·   {short(n_low * step)}   ·   {hours(n_low * step)}"
-            else:
-                text = f"✓  all {total} walls at level {mx}"
-            head = cv.create_text(x0, by + bh + S(6), anchor="nw", font=(UI_FONT, 10, "bold"),
-                                  fill=GREEN if not todo else GOLD, width=W - x0, text=text)
-            views.append([f"{acc} · Town Hall {sd.get('hall') or '?'}", text, f"All {todo} to level {mx}: {short(cost)}"
-                          + (f" · {hours(cost)}" if rate else "") if todo else ""])
-            if todo:
-                cv.create_text(x0, cv.bbox(head)[3] + S(2), anchor="nw", fill=MUTED, font=(UI_FONT, 9),
-                               width=W - x0, text=f"All {todo} to level {mx} (max for this Town Hall): {short(cost)}"
-                               + (f"   ·   {hours(cost)}" if rate else "")
-                               + (f"   ·   at {short(rate)} gold + elixir / h" if rate else ""))
-            y = cv.bbox("all")[3] + S(12)
-        if not y:
-            cv.create_text(0, 0, anchor="nw", fill=MUTED, font=(UI_FONT, 9),
-                           text="Scan an account in the Upgrade planner to see its walls here.")
-            y = S(24)
-        cv.configure(height=y)
+    def lifetime_view(self):
+        """[(icon, colour, total text)] + 'N attacks since ...' - the Lifetime loot card (and the phone's)."""
+        lt = self.cfg.get("lifetime_loot") or {}
+        big = lambda v: f"{v / 1e9:.2f}B" if v >= 1e9 else f"{v / 1e6:.1f}M" if v >= 1e6 else f"{v:,}"
+        cells = [(i, c, big(lt.get(k, 0))) for k, i, c in (("gold", "gold", GOLD), ("elixir", "elixir", PINK),
+                                                            ("dark", "dark", "#b9a3ff"))]
+        if lt.get("bgold") or lt.get("belixir"):
+            cells += [(i, c, big(lt.get(k, 0))) for k, i, c in (("bgold", "bgold", GOLD), ("belixir", "belixir", PINK))]
+        n = lt.get("attacks", 0) + lt.get("bb_attacks", 0)
+        return cells, (f"{n:,} attacks since {lt['since']}" if lt.get("since") else
+                       "Counts every attack from now on - it never resets.")
+
+    def render_lifetime(self):
+        for w in self.life_box.winfo_children():
+            w.destroy()
+        cells, note = self.lifetime_view()
+        grid = tk.Frame(self.life_box, bg=CARD)
+        grid.pack(fill="x")
+        for i, (icon, col, txt) in enumerate(cells):
+            cell = tk.Frame(grid, bg=CARD)
+            cell.grid(row=i // 3, column=i % 3, sticky="w", padx=S(0, 18), pady=S(2))
+            tk.Label(cell, image=self.ui_icon(icon, S(24)), bg=CARD).pack(side="left", padx=S(0, 6))
+            tk.Label(cell, text=txt, bg=CARD, fg=col, font=(self._font, 14, "bold")).pack(side="left")
+        tk.Label(self.life_box, text=note, bg=CARD, fg=MUTED, font=(UI_FONT, 9), anchor="w").pack(
+            fill="x", pady=S(6, 0))
 
     def reset_dashboard(self):
         for k, lbl in self.stat_labels.items():
@@ -6106,14 +8413,46 @@ class App(tk.Tk):
             self.ui(lambda: self.after(800, self._restart_now))
         self.bg(work)
 
+    def _nav_hover(self, page, on):
+        if self.tabs[page] is self.nb.nametowidget(self.nb.select()):
+            return
+        for w in self.nav[page]:
+            fade(w, "bg", "bg", "#141823" if on else SIDE, ms=120)
+
+    def _pulse(self, t=0):
+        """The live view's status dot breathes while farming; still and grey when idle."""
+        col = getattr(self, "_dot_col", MUTED)
+        if col == MUTED:
+            self.dot.itemconfigure(self.dot_id, fill=MUTED)
+        else:
+            self.dot.itemconfigure(self.dot_id, fill=mix(CARD, col, 0.45 + 0.55 * (0.5 + 0.5 * np.sin(t / 6))))
+        self.after(50, self._pulse, t + 1)
+
+    def count_to(self, lbl, v):
+        """A stat changes: its number counts up to the new value (ease-out, ~0.4 s)."""
+        try:
+            old = int(str(lbl.cget("text")).replace(",", ""))
+        except ValueError:
+            old = v
+        if old == v or not isinstance(v, int):
+            return lbl.config(text=f"{v:,}" if isinstance(v, int) else v)
+        if getattr(lbl, "_count", None):
+            lbl.after_cancel(lbl._count)
+
+        def step(i=1, n=12):
+            lbl.config(text=f"{round(old + (v - old) * (1 - (1 - i / n) ** 3)):,}")
+            lbl._count = lbl.after(30, step, i + 1) if i < n else None
+        step()
+
     def _tab_changed(self, _e=None):
         """The planner tab is built the first time it's opened (50+ cards: no need to slow the start-up)."""
         tab = self.nb.nametowidget(self.nb.select())
         for page, ws in self.nav.items():
             on = self.tabs[page] is tab
             for w in ws:
-                w.config(bg=NAV_ON if on else SIDE)
-            ws[2].config(font=(UI_FONT, 11, "bold" if on else "normal"))
+                fade(w, "bg", "bg", NAV_ON if on else SIDE)
+            fade(ws[0]._mark, "bg", "bg", GOLD if on else SIDE, ms=240)
+            ws[2].config(font=(UI_FONT, 11, "bold" if on else "normal"), fg=TEXT if on else "#b8bfce")
         if tab is self.planner_tab:
             if self.planner is None:
                 self.planner = PlannerTab(self, tab)
@@ -6178,14 +8517,12 @@ class App(tk.Tk):
         exe = python_gui_exe()
         subprocess.Popen([exe, os.path.abspath(__file__)], cwd=BASE_DIR, **DETACHED)
 
-    def send_report(self, reason, auto=False):
-        """bot.log, the debug screenshots, the live screen and the non-secret settings to the Discord webhook.
-        Automatic ones (on errors) at most every 15 min so a repeating error can't flood the channel."""
-        if not self.cfg.get("discord_webhook"):
-            if not auto:
-                self.log("No Discord webhook set (discord_webhook in bot.py / config.json).", "warn")
-            return
+    def save_report(self, reason="sent by hand", auto=False):
+        """bot.log, the debug screenshots, the live screen and the non-secret settings in debug_report.zip next to
+        bot.py - then that folder opens with it selected, to send to whoever helps. Also posted to the
+        Discord webhook if one is set (auto, on errors: only posted)."""
         self._report_t = time.time()
+        state = self.state_label.cget("text")
 
         def work():
             files, hide = [], re.compile(r"k=[\w-]+")
@@ -6196,16 +8533,18 @@ class App(tk.Tk):
                 pass
             try:  # what the Anywhere link's tunnel did (link problems)
                 with open(Tunnel.LOG, encoding="utf-8", errors="replace") as f:
-                    files.append(("cloudflared.log", "".join(f.readlines()[-80:]).encode()))
+                    files.append(("cloudflared.log", hide.sub("k=<hidden>", "".join(f.readlines()[-80:])).encode()))
             except OSError:
                 pass
             for name in ("debug_deploy.png", "debug_deploy_after.png", "debug_wall.png", "debug_boat.png",
-                         "debug_unknown.png", "debug_export.png", "debug_upgrade.png"):
+                         "debug_unknown.png", "debug_export.png", "debug_upgrade.png",
+                         "debug_accounts.png", "debug_switch.png"):
                 path = os.path.join(BASE_DIR, name)
                 if os.path.exists(path) and time.time() - os.path.getmtime(path) < 6 * 3600:
                     img = cv2.imread(path)
                     if img is not None:
-                        files.append((name.replace(".png", ".jpg"), cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()))
+                        files.append((name.replace(".png", ".jpg"),
+                                      cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()))
             try:
                 files.append(("screen_now.jpg", cv2.imencode(".jpg", self.adb.screenshot(),
                                                              [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()))
@@ -6215,11 +8554,20 @@ class App(tk.Tk):
             files.append(("settings.json", json.dumps({k: v for k, v in self.cfg.items() if k not in secret},
                                                       indent=1).encode()))
             text = (f"🐞 **Debug report** from **{host_name()}** (v{APP_VERSION}) - "
-                    f"{reason}\nState: {self.state_label.cget('text')}")
-            if post_discord(self.cfg, text, files):
+                    f"{reason}\nState: {state}")
+            if self.cfg.get("discord_webhook") and post_discord(self.cfg, text, files):
                 self.log(f"Debug report sent to Discord ({len(files)} files).", "ok")
-            elif not auto:
-                self.log("Couldn't send the debug report - details in bot.log.", "warn")
+            if auto:
+                return
+            out = os.path.join(BASE_DIR, "debug_report.zip")
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for name, data in files:
+                    z.writestr(name, data)
+            self.log(f"Debug report saved: {out} ({len(files)} files) - send that file to whoever is helping.", "ok")
+            if IS_MAC:
+                subprocess.Popen(["open", "-R", out])
+            elif IS_WIN:
+                subprocess.Popen(["explorer", "/select,", out])
         self.bg(work)
 
     def restart_app(self):
@@ -6227,9 +8575,7 @@ class App(tk.Tk):
         if self.thread and not messagebox.askyesno("Restart", "Farming is running - stop it and restart the app?"):
             return
         self.log("Restarting…")
-        self._close()
-        exe = python_gui_exe()
-        subprocess.Popen([exe, os.path.abspath(__file__)], cwd=BASE_DIR, **DETACHED)  # detached
+        self._restart_now()
 
     def _close(self):
         if self.bot:
@@ -6266,9 +8612,10 @@ class App(tk.Tk):
                 messagebox.showerror("Invalid value", f"'{label}' needs a number.")
                 return
         self.cfg.update(new)
-        if hasattr(self, "bb_var"):
-            self.bb_var.set(bool(self.cfg["builder_base_enabled"]))
+        for key, v in getattr(self, "opt_vars", {}).items():
+            v.set(bool(self.cfg[key]))
         self.adb.path = self.cfg["adb_path"]
+        self.show_tune()
         if HAVE_TESS:
             pytesseract.pytesseract.tesseract_cmd = self.cfg["tesseract_path"]
         save_config(self.cfg)
@@ -6281,7 +8628,7 @@ class App(tk.Tk):
             t.delete(*t.get_children())
             t.keep = keep
         for n, d in BUTTONS:
-            ok = os.path.exists(tpath(n))
+            ok = has_template(n)
             tag = "ok" if ok else "missing" if n in REQUIRED_BUTTONS else "optional"
             self.btn_tree.insert("", "end", iid=n, tags=(tag,),
                                  values=(d, "✓ Ready" if ok else "✗ Missing" if tag == "missing" else "—  Not set",
@@ -6320,7 +8667,8 @@ class App(tk.Tk):
                 self, f, f"Drag a tight box around: {dict(BUTTONS)[n]}", lambda c, ctr, b: self._save_button(n, c, ctr)))
 
     def _save_button(self, n, img, center):
-        cv2.imwrite(tpath(n), img)
+        cv2.imwrite(user_tpath(n), img)
+        self.vision._alts.pop(n, None)  # see the new capture now (a running bot picks it up on its next start)
         self.cfg["coords"][n] = list(center)
         save_config(self.cfg)
         self.log(f"Saved button '{n}'.", "ok")
@@ -6377,6 +8725,9 @@ class App(tk.Tk):
 
     def _save_point(self, n, center):
         self.cfg["fixed_points"][n] = list(center)
+        for line, keys in LINE_KEYS.items():  # a start / end set by hand: that line is start -> end again
+            if n in keys:
+                self.cfg["fixed_points"].pop(line, None)
         save_config(self.cfg)
         self.log(f"Saved point '{n}' at {center}.", "ok")
         self.refresh_setup()
@@ -6490,11 +8841,24 @@ class App(tk.Tk):
 # Self-check: python bot.py --selftest
 # ---------------------------------------------------------------------------
 def selftest():
+    global RANKED_MARK
+    with tempfile.TemporaryDirectory() as tmp:  # (never the real mark: a bot may be in a ranked battle right now)
+        real, RANKED_MARK = RANKED_MARK, os.path.join(tmp, "mark")
+        try:
+            run_selftest()
+        finally:
+            RANKED_MARK = real
+
+
+def run_selftest():
     px = bytes(range(24)) * 2  # 4x3 RGBA
     for extra in (b"", b"\0\0\0\0"):
         img = decode_raw(struct.pack("<III", 4, 3, 1) + extra + px)
         assert img.shape == (3, 4, 3) and tuple(img[0, 0]) == (2, 1, 0), "raw screencap decode"
     assert decode_raw(b"\x89PNG not raw at all") is None
+    assert groq_tap_ok("X", "close popup") and groq_tap_ok("'Try Again'", "connection lost")
+    assert not groq_tap_ok("Okay", "close popup") and not groq_tap_ok("Confirm", "")  # can confirm a gem spend
+    assert not groq_tap_ok("Close", "boost offer")
     assert panel_box(np.zeros((1080, 1920, 3), np.uint8)) is None, "no list open"
     # names as OCR reads them, and look-alikes that must not match
     assert name_match("Lonashot&", "Longshot") and name_match("New Hog Glider", "Hog Glider")
@@ -6502,6 +8866,182 @@ def selftest():
     assert not name_match("Ricochet Cannon", "Cannon") and not name_match("Dark Elixir Storage", "Elixir Storage")
     assert not name_match("Hog Rider", "Hog Glider") and not name_match("Miner", "Mine")
     assert all(map(is_wall, ("Wall", "Wall x28", "': Wall x2", "Wall xI50"))) and not is_wall("Wall Wrecker")
+    assert [count_of(n) for n in ("Wall x 150", "Wall x S", "Wall", "Cannon x4", "Wall x I9")] == [150, 5, 1, 4, 19]
+    _hx = "".join(f" {w:08x}" for w in struct.unpack("<6I", 'xx{"a": [1]}'.encode("utf-16-le")))
+    assert parcel_json(f"Result: Parcel(0x00000000:{_hx} '...')") == '{"a": [1]}' and parcel_json("") == ""
+    # Fill & Switch: full only after 2 real attacks where every storage barely rose
+    fb = type("F", (), {"log": lambda *a: None})()
+    hit = lambda gain, dmg=60, offer=(400_000, 400_000), dark=5000: (
+        setattr(fb, "_offered", offer), setattr(fb, "_dmg", dmg), Bot.note_full(fb, "A", gain, (1, 1, dark)),
+        Bot.storages_full(fb, "A"))[-1]
+    assert not hit([0, 0, 0], dmg=0) and not hit([0, 0, 0], offer=None) and not hit([300_000, 0, 0])
+    assert not hit([0, 0, 0]) and not hit([0, 0, 900], offer=(20_000, 400_000))  # 1 attack / dark rose
+    assert not hit([0, 0, 0]) and hit([5_000, 0, 0])  # dark's 2nd attack; +5k of 400k gold = under 5%
+    assert not hit([300_000, 0, 0])  # rose again: not full
+    # Ranked Battle: its own Find a Match while attacks are left, the normal one once all done / unreadable / off /
+    # it never starts, and never by way of a 'normal' hit that is really the ranked button
+    def menu(text, on=True, title=(832, 690), normal=(296, 799), bot=None, dim=1.0, ink=(170, 250, 255)):
+        f, tapped = np.zeros((1080, 1920, 3), np.uint8), []
+        x = 735
+        for ch in text:
+            if ch.isdigit():
+                g = cv2.resize(digit_glyphs()[int(ch)], (20, 28)) > 0.5
+                f[819:847, x:x + 20][g] = ink
+            else:
+                cv2.line(f, (x + 14, 819), (x + 6, 847), ink, 4)
+            x += 30
+        f = (f * dim).astype(np.uint8)
+        bot = bot or type("B", (), {"mark_ranked": Bot.mark_ranked, "log": lambda *a: None, "back_to_village": lambda s: "back"})()
+        bot.__dict__.update(mode="loot", cfg={"ranked_battles": on, "matchmaking_settle_delay": 0},
+                            hits={"find_match_button": normal}, find=lambda fr, n: title, tap=lambda xy, d: tapped.append(xy))
+        back = Bot.on_menu(bot, f, None)
+        return tapped[0] if tapped else back, bot._ranked, bot
+    for t in ("0/12", "11/12"):
+        assert menu(t)[:2] == ((832, 780), True), (t, menu(t)[:2])
+        assert menu(t, dim=0.6)[:2] == ((832, 780), True), t  # the game sometimes dims the whole menu (live)
+    assert all(menu(*a)[:2] == ((296, 799), False) for a in (("12/12",), ("0/12", False), ("0/12", True, None)))
+    b = menu("12/12", ink=(230, 230, 230))[2]  # 'Attacks Completed!' is written in white (live)
+    assert b._ranked_misread == 0 and menu("3/12", ink=(230, 230, 230))[0] == "back"
+    b = menu("")[2]  # unreadable: look twice more, then a normal battle
+    assert [menu("", bot=b)[0] for _ in range(2)] == ["back", (296, 799)] and menu("3/12", bot=b)[1]
+    assert menu("0/12", normal=(838, 807))[:2] == ("back", False)
+    b = menu("0/12")[2]
+    b.hits["ranked_confirm"], taps = (960, 492), []
+    b.tap = lambda xy, d: taps.append(xy)
+    blank = np.zeros((1080, 1920, 3), np.uint8)
+    for pv in ("ARMY", "RANKED_CONFIRM", "RANKED_CONFIRM"):
+        Bot.on_ranked_confirm(b, blank, pv)
+    assert taps == [(1146, 714)] * 3 and Bot.on_ranked_confirm(b, blank, "RANKED_CONFIRM") == "back"  # capped
+    assert Bot.on_ranked_confirm(b, blank, "ARMY") == "back" and len(taps) == 3  # not a ranked search of ours
+    # a battle is entered through the clouds, where the troop bar isn't up yet: its cards are read from a later frame
+    real_bar = troop_bar
+    try:
+        for ranked, tries, bars, want in ((True, 1, [[], [(195, 962, "troop", 17)]], "attack"),  # the live failure
+                                          (True, 1, [[], [(195, 962, "hero", None)]], "attack"),  # only heroes
+                                          (False, 0, [[], [(195, 962, "troop", 17)]], "attack"),
+                                          (True, 0, [[(195, 962, "used", None)]], "watch"),  # already deployed
+                                          (False, 0, [[]] * 10, "watch")):
+            seen, done, bb = iter(bars), [], Bot.__new__(Bot)
+            bb.__dict__.update(_ranked=ranked, _ranked_tries=tries, cfg={"deploy_spells": True}, hits={},
+                              wait_for=lambda *a, **k: None, shot=lambda: blank, sleep=lambda s: None,
+                              loading_screen=lambda f: False, log=lambda *a: None,
+                              attack=lambda g, e: done.append("attack"), finish_battle=lambda: done.append("watch"))
+            globals()["troop_bar"] = lambda f: next(seen)
+            Bot.on_battle(bb, blank, "ARMY")
+            assert done == [want], (ranked, tries, bars, done)
+    finally:
+        globals()["troop_bar"] = real_bar
+    # ranked survives a restart (the mark on disk) while it can still be the same battle, and is never surrendered
+    b.mark_ranked(True)
+    for age, want in ((60, True), (400, False)):
+        os.utime(RANKED_MARK, (time.time() - age,) * 2)
+        bb = Bot.__new__(Bot)
+        bb.__dict__.update(cfg={"deploy_spells": True}, hits={}, wait_for=lambda *a, **k: None, shot=lambda: blank,
+                          sleep=lambda s: None, loading_screen=lambda f: True, log=lambda *a: None,
+                          finish_battle=lambda: None)
+        Bot.on_battle(bb, blank, "START")
+        assert bool(getattr(bb, "_ranked", False)) is want, (age, want)
+    b.mark_ranked(False)
+    assert not os.path.exists(RANKED_MARK)
+    real_time, real_pct = time.time, damage_percent
+    try:
+        for ranked, dmg, ends, want in ((True, 0, 999, 0), (True, 80, 999, 0), (True, 80, 60, 0), (False, 80, 999, 2)):
+            now, taps, bb = [1000.0], [], Bot.__new__(Bot)
+            time.time = lambda: now[0]
+            globals()["damage_percent"] = lambda f, box: dmg
+            bb.__dict__.update(
+                _ranked=ranked, hits={}, log=lambda *a: None, emit=lambda *a: None, shot=lambda: blank,
+                sleep=lambda s: now.__setitem__(0, now[0] + max(s, 0.5)), pick_reward=lambda f: False,
+                read=lambda *a, **k: dmg, find=lambda f, n: (1, 1) if n == "return_home_button" and now[0] > 1000 + ends
+                else None, wait_for=lambda *a, **k: (5, 5), tap=lambda xy, d: taps.append(xy),
+                cfg=dict(DEFAULTS, smart_farm=False, hero_abilities=False, keep_looting_left=0, coords={},
+                         ocr_regions={"damage_percent_region": [0, 0, 1, 1]}))
+            bb.finish_battle()
+            assert len(taps) == want and now[0] - 1000 < 300, (ranked, dmg, ends, len(taps))
+    finally:
+        time.time, globals()["damage_percent"] = real_time, real_pct
+    # a picture the game drew too dark is scaled back up; a bright (or black) one is left alone
+    dim = np.full((40, 40, 3), 100, np.uint8)
+    dim[:8] = 198
+    assert brighten(dim).max() == 255 and brighten(blank) is blank
+    dim[:8] = 255
+    assert brighten(dim) is dim
+    # walls: only a dialog that says walls, this currency and never gems
+    assert wall_dialog_price("upgrade walls for 1 200 000 gold?", "gold") == 1200000
+    for text in ("upgrade walls for 1 200 000 elixir?", "upgrade cannon for 1200000 gold?",
+                 "upgrade walls for 1200000 gold or 500 gems?", "upgrade walls for gold?"):
+        assert wall_dialog_price(text, "gold") is None, text
+    # what to upgrade: affordable and dearest, no walls / Town Hall / new buildings / maxed rows; a plan goes first
+    rows = [("Cannon", 100, True), ("Mortar", 300, True), ("Archer Tower", 900, False), ("Wall", 950, True),
+            ("Town Hall", 990, True), ("New Cannon", 995, True)]
+    pick = lambda plan={}, levels={}, rows=rows, th=True, kind="builder": (pick_upgrade(
+        kind, rows, plan, levels, None, False, th) or [None])[0]
+    assert pick() == ("Mortar", 300) and pick(th=False) == ("Town Hall", 990) and pick(rows=rows[2:]) is None
+    assert pick(levels={("Mortar", 300): 0}) == ("Cannon", 100)
+    assert pick({("Cannon", 100): 0, ("Mortar", 300): 1}) == ("Cannon", 100)
+    assert pick_upgrade("bb_builder", [("Wall x3", 50, True)], {}, {}, None, True, True)[0] == ("Wall x3", 50)
+    # buttons matched together score exactly like one after another
+    v = Vision(os.path.join(BASE_DIR, "templates"))
+    noise = np.random.default_rng(1).integers(0, 255, (1080, 1920, 3), np.uint8)
+    v.prefetch(noise, DETECT_NAMES)
+    ahead = [v.score(noise, n) for n in DETECT_NAMES]
+    assert ahead == [v._match(noise, n) for n in DETECT_NAMES] and any(ahead)
+    # open on another device: waits before RELOAD, and leaves at once when the dialog goes or a restart is asked for
+    for gone, req, want in ((999, False, [(627, 616)]), (60, False, []), (999, True, [])):
+        now, taps, bb = [1000.0], [], Bot.__new__(Bot)
+        bb.__dict__.update(
+            log=lambda *a: None, emit=lambda *a: None, shot=lambda: blank, relaunch_req=req,
+            sleep=lambda s: now.__setitem__(0, now[0] + s), tap=lambda xy, d: taps.append((xy, now[0])),
+            find=lambda f, n: (823, 514) if now[0] < 1000 + gone else None)
+        try:
+            time.time = lambda: now[0]
+            bb.on_other_device(blank, None)
+        finally:
+            time.time = real_time
+        assert [t for t, _ in taps] == want and all(t >= 1000 + OTHER_DEVICE_WAIT for _, t in taps), (gone, req, taps)
+    # the camera check: a zoomed-in corner doesn't move on a pan, so it must pinch too (cost a live ranked attack)
+    real_fns = {k: globals()[k] for k in ("zoom_out", "touch_release", "pan_view")}
+    try:
+        cam = {"zoom": 2, "pinches": 0}
+
+        def pinch(adb, times):
+            cam["pinches"] += times
+            cam["zoom"] = max(0, cam["zoom"] - times)
+        globals().update(zoom_out=pinch, touch_release=lambda a: None, pan_view=lambda a, w: None)
+        bb = Bot.__new__(Bot)
+        bb.__dict__.update(cfg={"deploy_pan": "top-left"}, log=lambda *a: None, adb=type("", (), {
+            "screenshot": staticmethod(lambda: np.full((1080, 1920, 3), 100 * cam["zoom"], np.uint8))}))
+        bb.check_view()
+        assert cam == {"zoom": 0, "pinches": 3}, cam  # two to get there, one that moves nothing
+    finally:
+        globals().update(real_fns)
+    assert [menu("0/12", bot=b)[1] for _ in range(4)] == [True, True, False, False]
+    # drop lines through any number of points: spread by length; old start/end saves still work
+    pth = [[0, 0], [100, 0], [100, 300]]  # 400 long
+    assert path_point(pth, 0) == (0, 0) and path_point(pth, 0.25) == (100, 0) and path_point(pth, 1) == (100, 300)
+    assert path_point(pth, 0.5) == (100, 100) and path_point([[5, 5]], 0.7) == (5, 5)
+    assert fixed_path({"deploy_point": [1, 2], "deploy_line_end": [3, 4]}, "deploy_line") == [[1, 2], [3, 4]]
+    assert fixed_path({"deploy_point": [1, 2]}, "deploy_line") == [[1, 2], [1, 2]]
+    assert fixed_path({"deploy_line": pth, "deploy_point": [9, 9]}, "deploy_line") == pth
+    assert fixed_path({}, "deploy_line_2") == []
+    # Smart farming on made-up attacks: each takes 30% of what the base offers + a 400k win bonus; an attack takes
+    # 90 s (40 s battle + 50 s home again -> next search), after 10 s of searching
+    rng, recs = random.Random(1), []
+    for i in range(20):
+        g, e = rng.randrange(300_000, 2_000_000), rng.randrange(300_000, 2_000_000)
+        recs.append({"t0": i * 100, "time": i * 100 + 10, "home": i * 100 + 50, "search_s": 10, "offered": [g, e],
+                     "gain": [int(g * 0.3) + 200_000, int(e * 0.3) + 200_000, 0], "curve": [[1, 1, g, e]]})
+    m = farm_model(recs)
+    assert abs(m["share"] - 0.3) < 0.01 and abs(m["bonus"] - 400_000) < 5_000 and m["t_att"] == 90, m
+    want = sum(r["gain"][0] + r["gain"][1] for r in recs) / (20 * (10 + 40 + 50))  # loot / s over the whole cycle
+    assert abs(m["rate"] - want) < 1 and abs(smart_min(m) - (want * 90 - m["bonus"]) / m["share"]) < 1
+    assert farm_model(recs[:2]) is None
+    # the phone may only set gameplay settings, each with a value of its type
+    assert phone_value("hero_abilities", False) is False and phone_value("loot_gold_threshold", 900000.0) == 900000
+    assert phone_value("deploy_speed", "Slow") == "Slow" and phone_value("surrender_damage_threshold", 60) == 60.0
+    assert all(phone_value(k, v) is None for k, v in (("emulator_exe_path", "x"), ("adb_path", "x"), ("nope", 1),
+               ("hero_abilities", 1), ("loot_gold_threshold", True), ("loot_gold_threshold", -5),
+               ("loot_gold_threshold", "5"), ("deploy_speed", "Warp")))
     if wiki_data():  # price -> level, with the discount worked out from the whole list (Hammer Jam / Gold Pass)
         rows = [("Cannon x4", 3000000), ("Mortar x3", 21000000), ("Archer Queen", 380000), ("Laboratoru", 13000000)]
         for f in (1, 0.8, 0.5):
@@ -6579,11 +9119,12 @@ def make_package():
     cfg, _ = load_config()
     shared = {k: cfg.get(k, v) for k, v in DEFAULTS.items()}  # drops leftovers from the old bot
     shared.update(groq_api_key="", phone_view_key="", device="", accounts="", emulator_exe_path="",
+                  discord_webhook=DEFAULTS["discord_webhook"],
                   adb_path="", tesseract_path="",  # -> the bundled copies in the folder
                   auto_connect_target=DEFAULTS["auto_connect_target"], watchdog_enabled=False)
     out = os.path.join(BASE_DIR, "LootFarmer_share.zip")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in ("bot.py", "setup.ps1", "Setup.bat", "setup_mac.sh", "README.txt", "readme-macos.md"):
+        for f in ("bot.py", "setup.ps1", "Setup.bat", "setup_mac.sh", "README.md", "readme-windows.md"):
             z.write(os.path.join(BASE_DIR, f), f"LootFarmer/{f}")
         for folder in ("Tesseract-OCR", "platform-tools"):  # bundled tools: nothing to install
             for root, _, files in os.walk(os.path.join(BASE_DIR, folder)):
@@ -6605,7 +9146,7 @@ def make_package():
     print(f"Created {out}")
 
 
-PUBLISHED = ("bot.py", "setup.ps1", "Setup.bat", "setup_mac.sh", "README.txt", "readme-macos.md", ".gitignore",
+PUBLISHED = ("bot.py", "setup.ps1", "Setup.bat", "setup_mac.sh", "README.md", "readme-windows.md", ".gitignore",
             ".gitattributes")
 
 
@@ -6651,7 +9192,7 @@ def apply_update(man):
     config.json and anything not in the manifest are left alone. Returns the number of files updated."""
     changed = {}
     for path, digest in man["files"].items():
-        if ".." in path or path.startswith(("/", "\\")) or path == "config.json":
+        if ".." in path or ":" in path or path.startswith(("/", "\\")) or path == "config.json":
             continue  # never write outside the bot folder or over the user's settings
         local = os.path.join(BASE_DIR, path)
         if os.path.exists(local) and file_hash(local) == digest:
@@ -6719,7 +9260,7 @@ def make_update():
     their drop lines, settings and account setup; new settings get their defaults) and no bundled tools."""
     out = os.path.join(BASE_DIR, "LootFarmer_update.zip")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in ("bot.py", "setup.ps1", "Setup.bat", "README.txt"):
+        for f in ("bot.py", "setup.ps1", "Setup.bat", "setup_mac.sh", "README.md"):
             z.write(os.path.join(BASE_DIR, f), f"LootFarmer/{f}")
         for f in sorted(os.listdir(TEMPLATE_DIR)):
             if f.endswith(".png") and not f.startswith("old_"):
