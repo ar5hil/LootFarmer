@@ -1,7 +1,7 @@
 {
- "version": 39,
+ "version": 40,
  "files": {
-  "bot.py": "d41fc58a7c9129ec792a55a61490528f84fed88037cc8d49c8d97c24d25900ea",
+  "bot.py": "b7ea5e83e6947a97346e82b1b5c86684d33246257e8f3c3ce8a1f75c3597692b",
   "setup.ps1": "c91f2e940d7bdcdd5b5d47eab965122bc239d7880636abda5206de79c25c69d0",
   "Setup.bat": "3d3ea502d691eccb7207f2d7388826a07c48f3f0c8eafa6c0a96df51b88bb8d3",
   "setup_mac.sh": "df1433a3daa581b6c42b4007b36756546259b591069b5db1953e72fbd3c8243d",

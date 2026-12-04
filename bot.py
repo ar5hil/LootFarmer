@@ -74,7 +74,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Paths, constants, config
 # ---------------------------------------------------------------------------
-APP_VERSION = 39  # bumped by `python bot.py --publish`; friends get an Update button when GitHub has a higher one
+APP_VERSION = 40  # bumped by `python bot.py --publish`; friends get an Update button when GitHub has a higher one
 APP_ID = "ar5hil.LootFarmer"  # Windows taskbar identity (window + Start menu / desktop shortcuts)
 UPDATE_REPO = "ar5hil/LootFarmer"  # was Geo-Col/LootFarmer (GitHub redirects the old name)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1578,12 +1578,8 @@ def list_rows(frame, keep=None):
         return []
     x0, x1, py0, py1 = box
     k = frame.shape[1] / 1920
-    c = frame[py0:py1, x0:x1]
+    c = brighten(frame[py0:py1, x0:x1])  # a dimmed game (prices at ~178) read as no rows: 'every wall is max'
     hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
-    ref = int(hsv[:, :, 2][hsv[:, :, 1] < 60].max(initial=0))
-    if 0 < ref < 250:  # a dimmed screen (white text at ~178 on BlueStacks Air): stretch back to full brightness
-        c = cv2.convertScaleAbs(c, alpha=255 / ref)
-        hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
     b, g, r = (c[:, :, i].astype(int) for i in range(3))
     white = (hsv[:, :, 2] > 190) & (hsv[:, :, 1] < 60)
     red = (r > 170) & (r - g > 90) & (r - b > 60)
@@ -3182,6 +3178,7 @@ class Bot:
         c = crop(frame, (btn[0] - int(100 * k), btn[1] - int(78 * k), btn[0] + int(60 * k), btn[1] - int(33 * k)), 0)
         if c is None:
             return None
+        c = brighten(c)  # a red (unaffordable) price on a dimmed game is under the red cutoff
         hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
         b, g, r = (c[:, :, i].astype(int) for i in range(3))
         white = (hsv[:, :, 2] > hsv[:, :, 2].max() * 0.8) & (hsv[:, :, 1] < 70)
@@ -3315,15 +3312,15 @@ class Bot:
                 return hit
             self.sleep(0.5)
 
-    def wall_rows(self, icon):
+    def wall_rows(self, icon, read_all=False):
         """Open the builder list and read its 'Wall xN' rows: [(price, count, (x, y) now)], the list left on the page
         that shows them. This account's wall rows started on page N last time: dragged straight there (no reading on
         the way), and only rows priced like a wall get their name read (the slow part)."""
         wl = (wiki_data().get("home:wall") or {}).get("levels") or []
         costs = [lv["cost"] * f for lv in wl for f in DISCOUNTS]
-        keep = (lambda p: any(abs(p - c) <= max(c * 0.012, 600) for c in costs)) if costs else None
+        keep = (lambda p: any(abs(p - c) <= max(c * 0.012, 600) for c in costs)) if costs and not read_all else None
         acc = self._last_name or "?"
-        skip = self.__dict__.setdefault("_wall_page", {}).get(acc, 0)
+        skip = 0 if read_all else self.__dict__.setdefault("_wall_page", {}).get(acc, 0)
         if panel_box(self.shot()):
             self.tap(icon, 1.0)  # close + reopen: from the top
         self.tap(icon, 1.3)
@@ -3369,9 +3366,16 @@ class Bot:
         icon = top_bar(self.shot(), "builder")[0]
         self._no_list = False
         rows = self.wall_rows(icon)
-        self._no_wall_rows = (not rows or self._no_list) and not self.wall_price()  # the scan must agree: a
-        # misread list (dim screen) once 'saw' no Wall row while 325 walls were left
+        left = self.wall_price()  # the data export knows every wall's level: it, not a list read, says what's left
+        if not rows and left:  # a price off the wiki's (new discount?) skips the name read: every row, from the top
+            self.log("Walls: no Wall row seen, but this account's export has walls left - reading the whole list.")
+            self._no_list = False
+            rows = self.wall_rows(icon, read_all=True)
+        self._no_wall_rows = (not rows or self._no_list) and not left  # a misread list once 'saw' no Wall row
+        # (dimmed game) with 325 walls left and stopped the bot
         if not rows:
+            if left:
+                self.wall_fail("the export has walls left but the builder list shows none", self.shot())
             if panel_box(self.shot()):
                 self.tap(icon, 1.0)
             return False
@@ -3560,7 +3564,7 @@ class Bot:
             return self.wall_fail("couldn't select a wall", self.shot())
         if not more:
             return False  # every wall is max (the caller says so)
-        f = self.shot()
+        f = brighten(self.shot())
         lab = f[more[1] + 10:more[1] + 50, more[0] - 70:more[0] + 70].astype(int) if more != "open" else None
         disabled = lab is not None and ((lab[:, :, 2] > 170) & (lab[:, :, 2] - lab[:, :, 1] > 70) & (lab[:, :, 2] - lab[:, :, 0] > 50)).mean() > 0.08
         if disabled:

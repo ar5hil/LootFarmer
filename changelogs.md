@@ -8,6 +8,12 @@ branched/forked oddly — the macOS branch briefly carried v17 then jumped to
 v19; there was never a released v18 with distinct changes beyond the security
 work listed.
 
+## v40 — 2026-12-05
+- Walls trust the data export: when the export says walls are left and the builder list shows none, the list is read
+  again with every name read; if it still shows none, debug_wall.png is saved and farming goes on (never a stop).
+- The game's dimmed drawing mode (everything at ~70-78% brightness) is brightened before list prices, wall-bar prices
+  and the greyed Upgrade More check are read.
+
 ## v39 — 2026-12-01
 - Walls: the builder list is read on a dimmed screen too (prices on BlueStacks Air peak at ~178 brightness and were
   skipped, so the bot said "every wall is max" and stopped). It only says so now when the account's scan agrees.
